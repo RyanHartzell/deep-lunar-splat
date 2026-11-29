@@ -1,0 +1,26 @@
+# Standalone requirements for the rosbag SAM 2 labeler (python -m labeler).
+# Tested with Python 3.12, torch 2.14 (cu126), transformers 5.22.1.
+#
+# Install PyTorch first with the wheel matching your CUDA driver, e.g.:
+#   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
+# (CPU-only works, but propagation is slow and bf16 autocast is disabled.)
+torch>=2.5
+torchvision          # transformers' SAM 2 video/image processors use torchvision for fast preprocessing
+
+# SAM 2.1 video model + processor (weights download from the Hugging Face Hub on first run)
+transformers>=5.22
+huggingface_hub
+safetensors
+
+# Image I/O, masks, COCO RLE
+numpy
+opencv-python>=4.8   # or opencv-python-headless on a server without a display
+pillow
+pycocotools>=2.0.7
+
+# ROS 2 bag reading (no ROS install needed) and the web UI
+rosbags>=0.11
+nicegui>=4.1
+
+# Optional: faster HF downloads
+# hf_xet

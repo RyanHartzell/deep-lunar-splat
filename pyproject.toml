@@ -1,0 +1,26 @@
+[project]
+name = "labeler"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "huggingface-hub>=2.5.0",
+    "nicegui>=4.1",
+    "numpy>=2.5.5",
+    "opencv-python>=4.8",
+    "pillow>=13.0.0",
+    "pycocotools>=2.0.7",
+    "rosbags>=0.11",
+    "safetensors>=0.8.0",
+    "torch>=2.5",
+    "torchvision>=0.29.1",
+    "transformers>=5.22",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130" }]
+torchvision = [{ index = "pytorch-cu130" }]
