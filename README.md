@@ -49,13 +49,23 @@ python -m labeler.synthetic data/rosbags/synthetic_lunar --frames 60
    You can change or retype an object's class on its card, but only to a class of the same kind. On the frame: click = positive point, shift+click = negative,
    drag = box (a box works much better than one point for rocks with highlights). Only the selected object's
    prompts are drawn; every object's mask is. Each edit re-segments the current frame.
-4. **Propagate** (`p`): tracks every object through the whole clip from all prompted frames, then autosaves.
-   To fix drift, go to the bad frame, add points or a box there, and propagate again.
+4. **Propagate** (`p`): tracks each *included* object (checkbox on its card) from all its prompted frames over
+   its *frame range* (default the whole clip), then autosaves. Masks of excluded objects are left as they were;
+   an object's masks outside its range are dropped. To fix drift, go to the bad frame, add points or a box there,
+   and propagate again, e.g. with *active only* so just that object is re-tracked.
+   - **Frame ranges**: for objects that are only in view for part of the clip (a forward-facing camera driving past
+     them), set where it enters with `[` and where it leaves with `]` (or shift+click its row in the timeline);
+     `x` clears the range. The range always grows to cover the object's prompts, and a prompt added outside it
+     extends it. Saved per object as `frame_range` in `labels.json`.
+   - **Object timeline**: heatmap of objects x frames under the frame view. Brightness = mask area, white ticks =
+     prompts, hatched = outside the range, dimmed rows = excluded, top strip = objects per frame. Click a cell to
+     jump to that frame and object. *all / none / active only / in view* set which objects propagate.
 
 COCO category ids follow the order classes were first used in a clip (new ones are appended), so they can differ
 between clips. Merge clips by category *name*.
 
-Keys: `a`/`d` or arrows (shift = ±10), `n` new thing, `t` new stuff, `u` undo prompt, `p` propagate, `s` save, `m` masks on/off.
+Keys: `a`/`d` or arrows (shift = ±10), `n` new thing, `t` new stuff, `u` undo prompt, `p` propagate, `s` save, `m` masks on/off,
+`[` / `]` range start / end at this frame, `x` clear range, `i` include / exclude the active object.
 
 ## Output (`data/labels/<bag>/<topic>/<first>-<last>_s<stride>/`)
 | File | Contents |

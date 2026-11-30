@@ -5,6 +5,9 @@ Mouse on the frame:  click = positive point, shift+click (or "- point" mode) = n
 Only the selected object's prompts are drawn; every object's mask is.
 Keys:  a/d or arrows  prev/next frame (shift = 10)     n  new thing   t  new stuff (current class)
        u  undo last prompt (active object, this frame)  p  propagate   s  save        m  toggle masks
+       [ / ]  active object's range starts / ends here   x  clear its range           i  include / skip it
+Timeline: click = go to that frame + object, shift+click = move that object's nearest range end there.
+Propagate tracks only the included (checked) objects, each only inside its frame range; other masks are kept.
 """
 
 from __future__ import annotations
@@ -62,6 +65,7 @@ class State:
     busy: str = ""
     progress: float = 0.0
     cancel: bool = False
+    excluded: set = field(default_factory=set)          # objects left out of propagation (unchecked)
     _cache: OrderedDict = field(default_factory=OrderedDict)
 
     def rgb(self, i: int) -> np.ndarray:
@@ -119,6 +123,7 @@ def build(cfg: Config):
             if not S.clip:
                 img.set_source(render.to_data_url(np.zeros((360, 640, 3), np.uint8)))
                 frame_info.set_text("no clip open")
+                update_timeline()
                 return
             st = S.store
             colors = {oid: st.color(oid) for oid in st.objects}
@@ -131,6 +136,51 @@ def build(cfg: Config):
                                 f"stamp {f['stamp_ns'] / 1e9:.3f}s   {f['frame_id']}   "
                                 f"objects here {len(st.masks.get(S.frame, {}))}")
             prompted.refresh()
+            update_timeline()
+
+        tl = {"key": None, "geom": None}
+
+        def update_timeline(force: bool = False):
+            """Re-render the objects x frames heatmap when labels changed; always move the frame cursor."""
+            if not S.clip or not S.store.objects:
+                timeline_img.set_visibility(False)
+                timeline_hint.set_text("no objects yet" if S.clip else "")
+                return
+            st = S.store
+            rows = sorted(st.objects)
+            ranges = {oid: st.effective_range(oid) for oid in rows}
+            prompted_by = {oid: st.prompted_frames(oid) for oid in rows}
+            key = (id(st), st.version, tuple(rows), tuple(sorted(ranges.items())), tuple(sorted(S.excluded)),
+                   S.active, tuple((o, tuple(v)) for o, v in sorted(prompted_by.items())),
+                   tuple(st.objects[o].category for o in rows))
+            if force or key != tl["key"]:
+                rgb, geom = render.timeline(len(S.clip), rows, st.areas(), {oid: st.color(oid) for oid in rows},
+                                            labels_by_id(), ranges, prompted_by, S.excluded, S.active)
+                timeline_img.set_source(render.to_png_data_url(rgb))
+                tl["key"], tl["geom"] = key, geom
+                inc = [o for o in rows if o not in S.excluded]
+                timeline_hint.set_text(f"{len(inc)}/{len(rows)} objects included in propagation")
+            timeline_img.set_visibility(True)
+            g = tl["geom"]
+            x = g.x_of(S.frame + 0.5)
+            timeline_img.content = (f'<line x1="{x}" x2="{x}" y1="0" y2="{g.height}" stroke="#ffffff" '
+                                    f'stroke-width="{max(1, g.cw // 3)}" stroke-opacity="0.85"/>')
+
+        def on_timeline_mouse(e):
+            g = tl["geom"]
+            if not S.clip or g is None or e.type != "mousedown":
+                return
+            f, oid = g.hit(e.image_x, e.image_y)
+            if f is None:
+                return
+            if oid is not None and e.shift:
+                lo, hi = S.store.frame_range(oid)
+                S.store.set_frame_range(oid, **({"lo": f} if abs(f - lo) <= abs(f - hi) else {"hi": f}))
+                objects_panel.refresh()
+            if oid is not None and oid != S.active:
+                S.active = oid
+                objects_panel.refresh()
+            goto(f)
 
         def goto(i: int):
             if not S.clip:
@@ -204,6 +254,7 @@ def build(cfg: Config):
                 S.store.save(S.tracker.model_id if S.tracker else "")
             S.clip, S._cache = clip, OrderedDict()
             S.store = LabelStore(clip, cfg.categories)
+            S.excluded = set()
             S.active = next(iter(S.store.objects), None)
             for c in S.classes:  # classes typed earlier this session carry over to the new clip
                 if c not in S.store.categories and c not in cfg.categories:
@@ -331,7 +382,36 @@ def build(cfg: Config):
 
         def delete_object(oid: int):
             S.store.delete_object(oid)
+            S.excluded.discard(oid)
             S.active = next(iter(S.store.objects), None)
+            objects_panel.refresh()
+            redraw()
+
+        def set_range_end(oid: int | None, end: str, frame: int | None = None):
+            """end = 'lo' / 'hi' (to `frame`, default the current one) or 'clear' (whole clip)."""
+            if not S.store or oid not in S.store.objects:
+                return
+            if end == "clear":
+                S.store.objects[oid].frame_range = None
+                S.store.dirty = True
+            else:
+                S.store.set_frame_range(oid, **{end: S.frame if frame is None else frame})
+            lo, hi = S.store.frame_range(oid)
+            elo, ehi = S.store.effective_range(oid)
+            if (elo, ehi) != (lo, hi):
+                ui.notify(f"#{oid}: prompts at frames outside {lo}-{hi}; it is tracked over {elo}-{ehi}. "
+                          f"Clear those prompts to shrink it.", type="warning", multi_line=True)
+            objects_panel.refresh()
+            redraw()
+
+        def set_included(oids, include: bool):
+            for oid in oids:
+                (S.excluded.discard if include else S.excluded.add)(oid)
+            objects_panel.refresh()
+            redraw()
+
+        def include_only(oids):
+            S.excluded = set(S.store.objects) - set(oids) if S.store else set()
             objects_panel.refresh()
             redraw()
 
@@ -370,6 +450,11 @@ def build(cfg: Config):
             else:
                 neg = e.shift or S.click_mode == "- point"
                 S.store.add_prompt(Prompt(S.frame, S.active, "point", [x0, y0], positive=not neg))
+            lo, hi = S.store.frame_range(S.active)
+            if not lo <= S.frame <= hi:  # visible here after all: grow the range to this frame
+                S.store.set_frame_range(S.active, **({"lo": S.frame} if S.frame < lo else {"hi": S.frame}))
+                ui.notify(f"#{S.active} range extended to {S.store.frame_range(S.active)}", type="info")
+                objects_panel.refresh()
             await preview_after_edit()
 
         async def undo():
@@ -388,26 +473,39 @@ def build(cfg: Config):
                 redraw()
 
         # ---------------- propagation / sources / save ----------------
-        def _propagate(prompts):
-            n = len(S.clip)
-            done = 0
-            for f, masks in S.tracker.propagate(prompts, cancel=lambda: S.cancel):
-                S.store.set_masks(f, masks, replace=True)
-                done += 1
-                S.progress = done / n
+        def _propagate(prompts, ranges):
+            """Track the prompted objects in `ranges` ({obj_id: (lo, hi)}), each only over its range.
+            Their masks are replaced inside the range and dropped outside it; other objects are untouched."""
+            plan = S.tracker.plan(prompts, len(S.clip), ranges)
+            for oid in plan:
+                S.store.clear_outside_range(oid)
+            total, done, frames = max(sum(hi - lo + 1 for lo, _, hi in plan.values()), 1), 0, set()
+            for f, masks in S.tracker.propagate(prompts, ranges, cancel=lambda: S.cancel):
+                S.store.set_masks(f, masks, replace=False)
+                done += len(masks)
+                frames.add(f)
+                S.progress = done / total
             S.store.save(S.tracker.model_id)
-            return done
+            return len(plan), len(frames)
 
         async def propagate():
             if not S.store or not S.store.prompts:
                 ui.notify("add prompts first", type="warning")
                 return
+            oids = [oid for oid in sorted(S.store.objects) if oid not in S.excluded and S.store.prompted_frames(oid)]
+            if not oids:
+                ui.notify("no included object has prompts (check objects in the list / timeline)", type="warning")
+                return
             if not await ensure_tracker():
                 return
-            prompts = [p for p in S.store.prompts if p.obj_id in S.store.objects]
-            done = await job("propagating", _propagate, prompts)
-            if done is not None:
-                ui.notify(f"propagated {done} frames ({'cancelled, ' if S.cancel else ''}saved)",
+            prompts = [p for p in S.store.prompts if p.obj_id in oids]
+            ranges = {oid: S.store.effective_range(oid) for oid in oids}
+            res = await job("propagating", _propagate, prompts, ranges)
+            if res is not None:
+                skipped = len(S.store.objects) - len(oids)
+                ui.notify(f"propagated {res[0]} objects over {res[1]} frames"
+                          f"{f', {skipped} left as they were' if skipped else ''} "
+                          f"({'cancelled, ' if S.cancel else ''}saved)",
                           type="positive" if not S.cancel else "warning")
             objects_panel.refresh()
             redraw()
@@ -460,6 +558,14 @@ def build(cfg: Config):
             elif k == "m":
                 S.show_masks = not S.show_masks
                 redraw()
+            elif k == "[":
+                set_range_end(S.active, "lo")
+            elif k == "]":
+                set_range_end(S.active, "hi")
+            elif k == "x":
+                set_range_end(S.active, "clear")
+            elif k == "i" and S.active in S.store.objects:
+                set_included([S.active], S.active in S.excluded)
 
         # ---------------- layout ----------------
         ui.keyboard(on_key=on_key)
@@ -533,6 +639,27 @@ def build(cfg: Config):
                         .classes("grow").props("label")
                     ui.button(icon="chevron_right", on_click=lambda: goto(S.frame + 1)).props("dense flat")
                 frame_info = ui.label("").classes("mono")
+                with ui.card().classes("w-full p-2 gap-1"):
+                    with ui.row().classes("items-center gap-2 w-full"):
+                        ui.label("Object timeline").classes("text-weight-bold")
+                        timeline_hint = ui.label("").classes("text-xs text-grey-7")
+                        ui.space()
+                        ui.label("propagate:").classes("text-xs text-grey-7")
+                        ui.button("all", on_click=lambda: include_only(S.store.objects if S.store else [])) \
+                            .props("dense flat size=sm").tooltip("include every object")
+                        ui.button("none", on_click=lambda: include_only([])).props("dense flat size=sm")
+                        ui.button("active only", on_click=lambda: include_only([S.active] if S.active else [])) \
+                            .props("dense flat size=sm")
+                        ui.button("in view", on_click=lambda: include_only(
+                            [o for o in S.store.objects if o in S.store.masks.get(S.frame, {})
+                             or S.frame in S.store.prompted_frames(o)] if S.store else [])) \
+                            .props("dense flat size=sm").tooltip("objects with a mask or prompt on this frame")
+                    with ui.element("div").classes("w-full").style("max-height:45vh;overflow-y:auto"):
+                        timeline_img = ui.interactive_image(on_mouse=on_timeline_mouse, events=["mousedown"]) \
+                            .classes("w-full").style("image-rendering:pixelated;cursor:pointer").mark("timeline")
+                    ui.label("cell brightness = mask area (vs. that object's largest) · white ticks = prompts · "
+                             "hatched = outside range · dim row = skipped by propagate · top strip = objects per frame") \
+                        .classes("text-xs text-grey-7")
 
                 @ui.refreshable
                 def prompted():
@@ -586,14 +713,35 @@ def build(cfg: Config):
                                 ui.label(f"{S.store.coverage(o.id)}/{n}").classes("text-xs text-grey-7") \
                                     .tooltip("frames with a mask")
                                 ui.space()
+                                ui.checkbox(value=o.id not in S.excluded,
+                                            on_change=lambda e, oid=o.id: set_included([oid], e.value)) \
+                                    .props("dense size=xs").tooltip("include in propagation (i)")
                                 ui.button(icon="delete", on_click=lambda oid=o.id: delete_object(oid)) \
                                     .props("dense flat size=sm")
+                            lo, hi = S.store.frame_range(o.id)
+                            elo, ehi = S.store.effective_range(o.id)
+                            rtxt = f"frames {lo}–{hi}" if o.frame_range else f"frames all (0–{n - 1})"
+                            if (elo, ehi) != (lo, hi):
+                                rtxt += f" → {elo}–{ehi} (prompts)"
+                            with ui.row().classes("items-center gap-0 no-wrap w-full"):
+                                ui.label(rtxt) \
+                                    .classes("text-xs " + ("text-primary" if o.frame_range else "text-grey-7")) \
+                                    .tooltip("range this object is tracked over; masks outside it are dropped "
+                                             "on propagate")
+                                ui.space()
+                                ui.button("[ here", on_click=lambda oid=o.id: set_range_end(oid, "lo")) \
+                                    .props("dense flat size=sm no-caps").tooltip("range starts at this frame ([)")
+                                ui.button("here ]", on_click=lambda oid=o.id: set_range_end(oid, "hi")) \
+                                    .props("dense flat size=sm no-caps").tooltip("range ends at this frame (])")
+                                ui.button(icon="close", on_click=lambda oid=o.id: set_range_end(oid, "clear")) \
+                                    .props("dense flat size=sm").tooltip("whole clip (x)")
                             ui.input(placeholder="tag (open-set name / notes)", value=o.tag,
                                      on_change=lambda e, o=o: (setattr(o, "tag", e.value), setattr(S.store, "dirty", True))) \
                                 .props("dense").classes("w-full")
                 with ui.scroll_area().classes("w-full h-[70vh]"):
                     objects_panel()
 
+        ui.timer(1.0, lambda: update_timeline() if S.busy == "propagating" else None)
         refresh_classes()
         redraw()
 

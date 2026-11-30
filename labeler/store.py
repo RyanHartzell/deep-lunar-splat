@@ -45,6 +45,7 @@ class LabelObject:
     category: str
     tag: str = ""          # free text; for `unknown` this names the open-set feature ("bright ejecta", ...)
     note: str = ""
+    frame_range: list[int] | None = None  # [first, last] clip frames it is tracked over (None = whole clip)
     # thing / stuff is a property of the class: see LabelStore.kind_of
 
 
@@ -57,6 +58,8 @@ class LabelStore:
         self.prompts: list[Prompt] = []
         self.masks: dict[int, dict[int, dict]] = {}     # frame -> obj_id -> RLE
         self.dirty = False
+        self.version = 0                                 # bumped on every mask change (heatmap cache key)
+        self._areas: tuple[int, dict[int, np.ndarray]] | None = None
         self.load()
 
     # ---- classes ----
@@ -114,6 +117,7 @@ class LabelStore:
         for fm in self.masks.values():
             fm.pop(oid, None)
         self.dirty = True
+        self.version += 1
 
     def color(self, oid: int) -> tuple[int, int, int]:
         o = self.objects.get(oid)
@@ -154,8 +158,42 @@ class LabelStore:
         self.prompts = [p for p in self.prompts if not (p.frame == frame and p.obj_id == oid)]
         self.dirty = True
 
-    def prompted_frames(self) -> list[int]:
-        return sorted({p.frame for p in self.prompts if p.obj_id in self.objects})
+    def prompted_frames(self, oid: int | None = None) -> list[int]:
+        return sorted({p.frame for p in self.prompts if p.obj_id in self.objects and (oid is None or p.obj_id == oid)})
+
+    # ---- frame ranges (where an object is visible / tracked) ----
+    def frame_range(self, oid: int) -> tuple[int, int]:
+        """The object's tracked range [lo, hi] as set (whole clip if unset). Propagation widens it to
+        cover the object's prompts; see `effective_range`."""
+        r = self.objects[oid].frame_range
+        n = len(self.clip)
+        return (0, n - 1) if not r else (max(0, int(r[0])), min(n - 1, int(r[1])))
+
+    def effective_range(self, oid: int) -> tuple[int, int]:
+        lo, hi = self.frame_range(oid)
+        pf = self.prompted_frames(oid)
+        return (min([lo] + pf), max([hi] + pf))
+
+    def set_frame_range(self, oid: int, lo: int | None = None, hi: int | None = None):
+        """Set one or both ends (others kept); ends are swapped if crossed. The whole clip clears it."""
+        cur_lo, cur_hi = self.frame_range(oid)
+        lo, hi = cur_lo if lo is None else int(lo), cur_hi if hi is None else int(hi)
+        n = len(self.clip)
+        lo, hi = sorted((max(0, min(n - 1, lo)), max(0, min(n - 1, hi))))
+        self.objects[oid].frame_range = None if (lo, hi) == (0, n - 1) else [lo, hi]
+        self.dirty = True
+
+    def clear_outside_range(self, oid: int) -> int:
+        """Drop the object's masks outside its effective range. Returns how many were dropped."""
+        lo, hi = self.effective_range(oid)
+        dropped = 0
+        for f, fm in self.masks.items():
+            if not lo <= f <= hi and fm.pop(oid, None) is not None:
+                dropped += 1
+        if dropped:
+            self.dirty = True
+            self.version += 1
+        return dropped
 
     # ---- masks ----
     def set_masks(self, frame: int, masks: dict[int, np.ndarray], replace: bool = True):
@@ -167,12 +205,25 @@ class LabelStore:
                 fm.pop(oid, None)
         self.masks[frame] = fm
         self.dirty = True
+        self.version += 1
 
     def get_masks(self, frame: int) -> dict[int, np.ndarray]:
         return {oid: decode(r) for oid, r in self.masks.get(frame, {}).items() if oid in self.objects}
 
     def coverage(self, oid: int) -> int:
         return sum(1 for fm in self.masks.values() if oid in fm)
+
+    def areas(self) -> dict[int, np.ndarray]:
+        """{obj_id: per-frame mask area in pixels (0 = no mask)}, from the RLEs (no decoding); cached."""
+        if self._areas is None or self._areas[0] != self.version:
+            n = len(self.clip)
+            out = {oid: np.zeros(n, np.float32) for oid in self.objects}
+            for f, fm in list(self.masks.items()):  # list(): propagation may add frames meanwhile
+                for oid, rle in list(fm.items()):
+                    if oid in out and 0 <= f < n:
+                        out[oid][f] = float(mask_utils.area(_bytes_rle(rle)))
+            self._areas = (self.version, out)
+        return self._areas[1]
 
     # ---- persistence ----
     @property
@@ -196,6 +247,7 @@ class LabelStore:
             for a in coco["annotations"]:
                 self.masks.setdefault(a["image_id"], {})[a["track_id"]] = a["segmentation"]
         self.dirty = False
+        self.version += 1
 
     def save(self, model_id: str = "", write_index_pngs: bool = True) -> Path:
         self.labels_path.write_text(json.dumps({

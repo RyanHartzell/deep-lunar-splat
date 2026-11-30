@@ -5,9 +5,13 @@ tracked yet; a click on an already-propagated frame is stored as an ordinary tra
 overwritten on the next propagation. So this wrapper treats the label store's prompts as the source
 of truth and rebuilds tracking from them each time:
   * `preview(frame)`   reset tracking, add only that frame's prompts, run one frame (fast, interactive)
-  * `propagate()`      reset tracking, add every prompted frame as a conditioning frame (ascending),
-                       then propagate forward from the first prompted frame and backward to frame 0.
-Reset keeps the session's cached frames (the expensive preprocessing), so both are cheap to repeat.
+  * `propagate()`      one tracking session per object, each conditioned on all of that object's
+                       prompted frames; every object is tracked forward from its first prompted frame
+                       to the end of its frame range, then backward to the start of its range.
+The per-object sessions share the base session's preprocessed frames and its vision-feature cache, and
+are stepped frame by frame in lockstep, so the image encoder still runs once per frame no matter how many
+objects are visible there, and an object costs nothing on frames outside its range. (Objects are
+independent in SAM 2: the joint session also runs each object separately and only batches memory encoding.)
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
@@ -84,8 +89,22 @@ class Sam2Tracker:
         if self.session is None:
             raise RuntimeError("no video loaded in the SAM 2 session")
 
-    def _add_frame_prompts(self, frame: int, prompts: list[Prompt]) -> list[int]:
+    def _object_session(self):
+        """An empty tracking session that shares the base session's frames and vision-feature cache."""
+        from transformers import Sam2VideoInferenceSession
+
+        b = self.session
+        s = Sam2VideoInferenceSession(video_height=b.video_height, video_width=b.video_width,
+                                      inference_device=b.inference_device,
+                                      inference_state_device=b.inference_state_device,
+                                      video_storage_device=b.video_storage_device, dtype=b.dtype)
+        s.processed_frames = b.processed_frames  # same dict: no copy of the clip
+        s.cache = b.cache                        # frame f is encoded once for every object stepped on f
+        return s
+
+    def _add_frame_prompts(self, frame: int, prompts: list[Prompt], session=None) -> list[int]:
         """Register every object's prompts for one frame, then mark them all as new inputs."""
+        session = session or self.session
         by_obj: dict[int, list[Prompt]] = defaultdict(list)
         for p in prompts:
             by_obj[p.obj_id].append(p)
@@ -101,10 +120,10 @@ class Sam2Tracker:
                 kw["input_labels"] = [[[1 if p.positive else 0 for p in pts]]]
             if not kw:
                 continue
-            self.proc.add_inputs_to_inference_session(inference_session=self.session, frame_idx=frame,
+            self.proc.add_inputs_to_inference_session(inference_session=session, frame_idx=frame,
                                                       obj_ids=oid, **kw)
             added.append(oid)
-        self.session.obj_with_new_inputs = list(added)  # each add call overwrites this; restore all
+        session.obj_with_new_inputs = list(added)  # each add call overwrites this; restore all
         return added
 
     def _to_masks(self, out) -> dict[int, np.ndarray]:
@@ -128,37 +147,79 @@ class Sam2Tracker:
                 out = self.model(inference_session=self.session, frame_idx=frame)
             return self._to_masks(out)
 
-    @torch.inference_mode()
-    def propagate(self, prompts: list[Prompt], frame_range: tuple[int, int] | None = None,
-                  cancel: Callable[[], bool] = lambda: False) -> Iterator[tuple[int, dict[int, np.ndarray]]]:
-        """Yield (frame, {obj_id: mask}) over the clip (or `frame_range`, inclusive), conditioned on
-        every prompted frame. Forward from the first prompted frame, then backward from it."""
-        self._require_session()
-        n = self.num_frames
-        lo, hi = frame_range or (0, n - 1)
-        by_frame: dict[int, list[Prompt]] = defaultdict(list)
+    @staticmethod
+    def plan(prompts: list[Prompt], num_frames: int,
+             ranges: dict[int, tuple[int, int]] | None = None) -> dict[int, tuple[int, int, int]]:
+        """{obj_id: (lo, start, hi)}: the inclusive frame range each prompted object is tracked over
+        (its `ranges` entry, default the whole clip, widened to cover its prompts) and its first
+        prompted frame, where forward tracking starts and backward tracking begins."""
+        frames: dict[int, list[int]] = defaultdict(list)
         for p in prompts:
-            by_frame[p.frame].append(p)
-        if not by_frame:
+            frames[p.obj_id].append(p.frame)
+        out = {}
+        for oid, fs in frames.items():
+            lo, hi = (ranges or {}).get(oid) or (0, num_frames - 1)
+            lo, hi = max(0, min(int(lo), min(fs))), min(num_frames - 1, max(int(hi), max(fs)))
+            out[oid] = (lo, min(fs), hi)
+        return out
+
+    @torch.inference_mode()
+    def propagate(self, prompts: list[Prompt], ranges: dict[int, tuple[int, int]] | None = None,
+                  cancel: Callable[[], bool] = lambda: False) -> Iterator[tuple[int, dict[int, np.ndarray]]]:
+        """Yield (frame, {obj_id: mask}) for every object with prompts, each over its own frame range
+        (`ranges[obj_id]`, inclusive; default the whole clip; always widened to cover the object's
+        prompts; see `plan`). A frame is yielded once per sweep with the objects stepped on it: the
+        forward sweep first (ascending), then the backward sweep (descending, frames before each
+        object's first prompt only)."""
+        self._require_session()
+        by_obj: dict[int, list[Prompt]] = defaultdict(list)
+        for p in prompts:
+            by_obj[p.obj_id].append(p)
+        plan = self.plan(prompts, self.num_frames, ranges)
+        if not plan:
             return
         with self.lock:
-            self.session.reset_tracking_data()
-            for f in sorted(by_frame):
-                if self._add_frame_prompts(f, by_frame[f]):
+            tracks = []
+            for oid in sorted(plan):
+                sess = self._object_session()
+                by_frame: dict[int, list[Prompt]] = defaultdict(list)
+                for p in by_obj[oid]:
+                    by_frame[p.frame].append(p)
+                for f in sorted(by_frame):  # every prompted frame becomes a conditioning frame
+                    if self._add_frame_prompts(f, by_frame[f], sess):
+                        with self._amp():
+                            self.model(inference_session=sess, frame_idx=f)
+                if sess.get_obj_num():
+                    tracks.append(_Track(oid, sess, *plan[oid]))
+            if not tracks:
+                return
+
+            def step(f: int, active: list[_Track], reverse: bool) -> dict[int, np.ndarray]:
+                masks = {}
+                for t in active:
                     with self._amp():
-                        self.model(inference_session=self.session, frame_idx=f)
-            start = max(lo, min(by_frame))
-            fwd = self.model.propagate_in_video_iterator(inference_session=self.session, start_frame_idx=start,
-                                                         max_frame_num_to_track=hi - start)
-            for out in self._steps(fwd):
-                yield out.frame_idx, self._to_masks(out)
+                        out = self.model(inference_session=t.session, frame_idx=f, reverse=reverse)
+                    masks.update(self._to_masks(out))
+                return masks
+
+            for f in range(min(t.start for t in tracks), max(t.hi for t in tracks) + 1):
+                active = [t for t in tracks if t.start <= f <= t.hi]
+                if active:
+                    yield f, step(f, active, False)
                 if cancel():
                     return
-            if start > lo:
-                bwd = self.model.propagate_in_video_iterator(inference_session=self.session, start_frame_idx=start,
-                                                             max_frame_num_to_track=start - lo, reverse=True)
-                for out in self._steps(bwd):
-                    if out.frame_idx != start:
-                        yield out.frame_idx, self._to_masks(out)
-                    if cancel():
-                        return
+            for f in range(max(t.start for t in tracks) - 1, min(t.lo for t in tracks) - 1, -1):
+                active = [t for t in tracks if t.lo <= f < t.start]
+                if active:
+                    yield f, step(f, active, True)
+                if cancel():
+                    return
+
+
+@dataclass
+class _Track:
+    obj_id: int
+    session: object
+    lo: int       # tracked over [lo, hi]
+    start: int    # first prompted frame: forward from here to hi, backward from here to lo
+    hi: int
