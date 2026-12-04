@@ -41,6 +41,8 @@ class SeedObject:
     tag: str = ""
     meta: dict = field(default_factory=dict)
     kind: str = "thing"                         # "thing" (an instance) or "stuff" (a region of the class)
+    frame_range: list[int] | None = None        # [first, last] clip frames it is in view (None = whole clip)
+    masks: dict = field(default_factory=dict)   # {clip frame: COCO RLE} masks the source already made (no SAM 2)
 
 
 class PromptSource(Protocol):
@@ -76,31 +78,5 @@ def rotate_uv_180(uv: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
     return np.stack([(w - 1) - uv[:, 0], (h - 1) - uv[:, 1]], axis=1)
 
 
-class ProjectedGTPromptSource:
-    """STUB: seed SAM 2 with ground-truth rock / crater tops projected into each clip frame.
-
-    Intended pipeline (not implemented yet):
-      1. Read GT feature positions (rock tops / crater centres + class) from the GT bag directory.
-         Needs: the GT message type and the frame its points are expressed in.
-      2. For each clip frame (or every Nth), look up T_camera<-gt_frame at `frame["stamp_ns"]`,
-         using the camera frame in `frame["frame_id"]`. Sources: /tf + /tf_static from the bag;
-         if /tf_static is missing, build the static chain from the robot URDF.
-      3. `project_points(...)` with clip.meta["camera_info"] K/D (raw image), then `rotate_uv_180`
-         if clip.rotation_deg == 180. Keep visible points and drop occluded or far ones (range gate).
-      4. One SeedObject per GT feature: a positive point at the projected top, on the frame where
-         the feature is closest / most central. SAM 2 then propagates through the clip.
-         Craters may need a box or several points rather than a single centre point.
-    """
-
-    name = "projected_gt"
-
-    def __init__(self, gt_bag_dir, urdf_path=None, gt_topic: str | None = None):
-        self.gt_bag_dir, self.urdf_path, self.gt_topic = gt_bag_dir, urdf_path, gt_topic
-
-    def seed(self, clip: Clip) -> list[SeedObject]:
-        raise NotImplementedError(
-            "ProjectedGTPromptSource is a stub. Needs: GT message type and frame, TF source "
-            "(/tf_static in bag or URDF), and camera_info in the clip. See the class docstring.")
-
-
-PROMPT_SOURCES: dict[str, type] = {"projected_gt": ProjectedGTPromptSource}
+# Sources with their own UI (surveyed landmarks -> backprojection / depth masks) live in `gt.py` and the Costmap tab.
+PROMPT_SOURCES: dict[str, type] = {}

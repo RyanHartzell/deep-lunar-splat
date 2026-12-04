@@ -1,6 +1,8 @@
-"""python -m labeler [--bag-root data/rosbags] [--labels-root data/labels] [--classes rock crater] ..."""
+"""python -m labeler [--bag-root data/rosbags] [--labels-root data/labels] [--survey-root data/surveys] [--urdf robot.urdf] ..."""
 
 import argparse
+import faulthandler
+import time
 from pathlib import Path
 
 from nicegui import ui
@@ -19,15 +21,27 @@ def main():
     ap.add_argument("--fp32", action="store_true", help="disable bf16 autocast (slower, same masks in tests)")
     ap.add_argument("--no-rotate", action="store_true",
                     help="don't rotate frames 180 degrees on extraction (default: rotate, camera is upside down)")
-    ap.add_argument("--gt-bags", type=Path, default=None, help="GT rock/crater bags (projected-GT source, stub)")
-    ap.add_argument("--urdf", type=Path, default=None, help="robot URDF (projected-GT source, stub)")
+    ap.add_argument("--survey-root", type=Path, default=Path("data/surveys"),
+                    help="scanned for landmark surveys: dirs of rock / crater / flag bags with /pointcloud")
+    ap.add_argument("--survey", "--gt-bags", type=Path, default=None, help="landmark survey dir to load on start")
+    ap.add_argument("--urdf", type=Path, default=None,
+                    help="robot URDF (base_link -> camera + the mocap marker origin link), for TF in the Costmap tab")
+    ap.add_argument("--autosave-sec", type=float, default=15.0,
+                    help="checkpoint labels.json + annotations.json this often when they changed (0 = off)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
     a.labels_root.mkdir(parents=True, exist_ok=True)
+    # a hard crash (segfault in native code, ...) skips every Python handler: at least record where it happened
+    crash_log = open(a.labels_root / "labeler_crash.log", "a")
+    crash_log.write(f"--- labeler started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    crash_log.flush()
+    faulthandler.enable(file=crash_log, all_threads=True)
     root = build(Config(bag_root=a.bag_root.resolve(), labels_root=a.labels_root.resolve(), categories=a.classes,
-                        model=a.model, bf16=not a.fp32, rotate_180=not a.no_rotate, gt_bags=a.gt_bags, urdf=a.urdf))
+                        model=a.model, bf16=not a.fp32, rotate_180=not a.no_rotate,
+                        survey_root=a.survey_root.resolve(), survey=a.survey.resolve() if a.survey else None,
+                        urdf=a.urdf.resolve() if a.urdf else None, autosave_sec=a.autosave_sec))
     ui.run(root, host=a.host, port=a.port, title="Rosbag SAM 2 labeler", reload=False, show=not a.no_browser,
            show_welcome_message=True)
 

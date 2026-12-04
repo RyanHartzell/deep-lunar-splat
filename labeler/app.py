@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,9 +23,9 @@ import numpy as np
 from nicegui import app, run, ui
 
 from . import bag as bagio
-from . import render
+from . import costmap_tab, render
 from .clip import Clip, extract_clip, list_clips, write_mp4
-from .prompts import PROMPT_SOURCES, Prompt
+from .prompts import Prompt
 from .sam2_tracker import MODELS, Sam2Tracker
 from .store import STUFF, THING, UNKNOWN, LabelStore
 
@@ -39,8 +40,10 @@ class Config:
     model: str = "base-plus"
     bf16: bool = True
     rotate_180: bool = True       # camera mounted upside down: rotate frames on extraction
-    gt_bags: Path | None = None   # for ProjectedGTPromptSource (stub)
-    urdf: Path | None = None
+    survey_root: Path = Path("data/surveys")   # scanned for landmark surveys (Costmap tab)
+    survey: Path | None = None                 # survey loaded when the Costmap tab opens
+    urdf: Path | None = None                   # robot URDF for TF (Costmap tab)
+    autosave_sec: float = 15.0                 # checkpoint labels this often when they changed (0 = off)
 
 
 @dataclass
@@ -66,6 +69,8 @@ class State:
     progress: float = 0.0
     cancel: bool = False
     excluded: set = field(default_factory=set)          # objects left out of propagation (unchecked)
+    cmap: object = None                                 # Costmap tab state (costmap_tab.CState)
+    tab: str = "Label"
     _cache: OrderedDict = field(default_factory=OrderedDict)
 
     def rgb(self, i: int) -> np.ndarray:
@@ -87,6 +92,7 @@ def build(cfg: Config):
               classes=list(cfg.categories) + ([UNKNOWN] if UNKNOWN not in cfg.categories else []))
 
     def index():
+        S.tab = "Label"
         ui.add_css(".mono{font-family:ui-monospace,monospace;font-size:12px}"
                    ".nicegui-interactive-image img{-webkit-user-drag:none;user-select:none}")
         mouse = {"down": None}
@@ -250,10 +256,13 @@ def build(cfg: Config):
                 open_clip(clip)
 
         def open_clip(clip: Clip):
-            if S.store and S.store.dirty:
+            if S.store and S.store.needs_full_save:
                 S.store.save(S.tracker.model_id if S.tracker else "")
             S.clip, S._cache = clip, OrderedDict()
             S.store = LabelStore(clip, cfg.categories)
+            if S.store.recovered_from_backup:
+                ui.notify(f"{', '.join(S.store.recovered_from_backup)} couldn't be read; loaded the previous save "
+                          f"(.bak) instead", type="warning", multi_line=True, timeout=0, close_button=True)
             S.excluded = set()
             S.active = next(iter(S.store.objects), None)
             for c in S.classes:  # classes typed earlier this session carry over to the new clip
@@ -419,14 +428,16 @@ def build(cfg: Config):
             """Re-run SAM 2 on this frame for every object prompted here (no tracking memory)."""
             if not await ensure_tracker():
                 return
-            here = S.store.prompts_on(S.frame)
+            # pin the frame / store / object now: the user may move on (keys still work) while SAM 2 runs
+            store, frame, active = S.store, S.frame, S.active
+            here = store.prompts_on(frame)
             prompted_ids = {p.obj_id for p in here}
-            touched = prompted_ids | ({S.active} if S.active else set())
-            masks = await job("segmenting", S.tracker.preview, S.frame, here)
-            if masks is None:
+            touched = prompted_ids | ({active} if active else set())
+            masks = await job("segmenting", S.tracker.preview, frame, here)
+            if masks is None or S.store is not store:
                 return
-            S.store.set_masks(S.frame, {oid: masks.get(oid, np.zeros(S.clip.size_hw, bool)) for oid in touched},
-                              replace=False)
+            store.set_masks(frame, {oid: masks.get(oid, np.zeros(store.clip.size_hw, bool)) for oid in touched
+                                    if oid in store.objects}, replace=False)
             objects_panel.refresh()
             redraw()
 
@@ -517,27 +528,18 @@ def build(cfg: Config):
             if p:
                 ui.notify(f"saved {p.relative_to(cfg.labels_root)} + masks/*.png", type="positive")
 
-        async def run_source(name: str):
-            if not S.clip:
-                ui.notify("open a clip first", type="warning")
-                return
-            try:
-                source = PROMPT_SOURCES[name](gt_bag_dir=cfg.gt_bags, urdf_path=cfg.urdf)
-                seeds = await run.io_bound(source.seed, S.clip)
-            except NotImplementedError as e:
-                ui.notify(str(e), type="info", multi_line=True, timeout=10000)
-                return
-            except Exception as e:
-                notify_err(e)
-                return
-            ids = S.store.add_seeds(seeds)
-            ui.notify(f"{name}: {len(ids)} objects seeded; Propagate to track them", type="positive")
-            objects_panel.refresh()
+        def after_seed():
+            """Objects were added from outside the Label tab (Costmap tab seeding)."""
+            S.class_kinds.update({c: S.store.kind_of(c) for c in S.store.categories})
+            for c in S.store.categories:
+                if c not in S.classes:
+                    S.classes.append(c)
+            refresh_classes()
             redraw()
 
         # ---------------- keyboard ----------------
         async def on_key(e):
-            if not e.action.keydown or not S.clip:
+            if not e.action.keydown or not S.clip or S.tab != "Label":
                 return
             k = e.key.name if hasattr(e.key, "name") else str(e.key)
             step = 10 if e.modifiers.shift else 1
@@ -569,177 +571,205 @@ def build(cfg: Config):
 
         # ---------------- layout ----------------
         ui.keyboard(on_key=on_key)
-        with ui.header().classes("items-center py-1 bg-grey-9"):
+        with ui.header().classes("items-center py-0 bg-grey-9"):
             ui.label("Rosbag SAM 2 labeler").classes("text-lg")
+            with ui.tabs().props("dense inline-label") as tabs:
+                ui.tab("Label", icon="brush")
+                ui.tab("Costmap", icon="map")
             ui.space()
             ui.label().bind_text_from(S, "busy").classes("text-amber-4")
+            save_status = ui.label("").classes("text-xs text-grey-5 q-mx-sm")
+
+            def update_save_status():
+                st = S.store
+                if st is None:
+                    save_status.set_text("")
+                elif st.dirty:
+                    save_status.set_text("● unsaved changes" + (f" (autosave every {cfg.autosave_sec:g}s)"
+                                                                if cfg.autosave_sec > 0 else ""))
+                    save_status.classes(replace="text-xs text-amber-5 q-mx-sm")
+                elif st.last_saved:
+                    save_status.set_text(f"saved {time.strftime('%H:%M:%S', time.localtime(st.last_saved))}")
+                    save_status.classes(replace="text-xs text-grey-5 q-mx-sm")
+                else:
+                    save_status.set_text("")
+
+            ui.timer(1.0, update_save_status)
             ui.button("Cancel", on_click=lambda: setattr(S, "cancel", True)).props("flat dense color=amber") \
                 .bind_visibility_from(S, "busy", backward=lambda b: b == "propagating")
         progress = ui.linear_progress(show_value=False).props("instant-feedback").classes("w-full")
         progress.bind_value_from(S, "progress").bind_visibility_from(S, "busy", backward=bool)
 
-        with ui.row().classes("w-full no-wrap items-start gap-3 p-2"):
-            # ---- left: source + clip + model ----
-            with ui.column().classes("w-80 shrink-0 gap-1"):
-                with ui.card().classes("w-full p-2 gap-1"):
-                    ui.label("Bag").classes("text-weight-bold")
-                    bag_select = ui.select(bag_options(), label=f"bags under {cfg.bag_root}").classes("w-full")
-                    bag_path = ui.input("…or path to bag dir / .mcap / .db3").classes("w-full").mark("bag_path")
-                    with ui.row().classes("gap-1"):
-                        ui.button("Open bag", on_click=open_bag).props("dense")
-                        ui.button(icon="refresh", on_click=lambda: bag_select.set_options(bag_options())) \
-                            .props("dense flat").tooltip("rescan bag root")
-                    topic_select = ui.select({}, label="image topic", on_change=on_topic).classes("w-full").mark("topic")
-                    info_select = ui.select({"": "(none)"}, value="", label="camera_info topic (saved with clip)") \
-                        .classes("w-full")
-                    ui.label("message range (topic indices)").classes("text-xs text-grey-7")
-                    rng = ui.range(min=0, max=1, value={"min": 0, "max": 1},
-                                   on_change=lambda: update_clip_estimate()).props("label")
-                    with ui.row().classes("items-center gap-2"):
-                        stride = ui.number("stride", value=1, min=1, step=1, on_change=lambda: update_clip_estimate()) \
-                            .classes("w-24")
-                        rotate_sw = ui.switch("rotate 180°", value=cfg.rotate_180) \
-                            .tooltip("camera mounted upside down: frames are rotated when extracted")
-                    clip_est = ui.label("").classes("text-sm text-grey-8")
-                    ui.button("Extract clip", on_click=do_extract).props("dense color=primary")
-                with ui.card().classes("w-full p-2 gap-1"):
-                    ui.label("Clips").classes("text-weight-bold")
-                    clip_select = ui.select(clip_options(), label=f"extracted under {cfg.labels_root}",
-                                            on_change=on_clip_select).classes("w-full")
-                    ui.button("Write MP4", on_click=do_write_mp4).props("dense flat") \
-                        .tooltip("(re)write clip.mp4 in the clip dir (done automatically on extraction)")
-                with ui.card().classes("w-full p-2 gap-1"):
-                    ui.label("SAM 2.1").classes("text-weight-bold")
-                    model_select = ui.select(list(MODELS), value=cfg.model, label="checkpoint").classes("w-full").mark("model")
-                    model_status = ui.label("not loaded").classes("mono")
-                    ui.button("Load model + clip", on_click=ensure_tracker).props("dense")
-                with ui.card().classes("w-full p-2 gap-1"):
-                    ui.label("Prompt sources").classes("text-weight-bold")
-                    for name in PROMPT_SOURCES:
-                        ui.button(f"Seed from {name}", on_click=lambda n=name: run_source(n)) \
-                            .props("dense flat").tooltip("stub: projects GT rock/crater tops via TF + camera_info")
+        async def on_tab(e):
+            S.tab = e.value
+            if e.value == "Costmap":
+                await show_costmap()
+            else:
+                redraw()
 
-            # ---- centre: frame ----
-            with ui.column().classes("grow gap-1 min-w-0"):
-                with ui.row().classes("items-center gap-2 w-full"):
-                    ui.toggle(["+ point", "- point"], value=S.click_mode,
-                              on_change=lambda e: setattr(S, "click_mode", e.value)).props("dense")
-                    ui.label("drag = box · shift+click = negative").classes("text-xs text-grey-7")
-                    ui.space()
-                    ui.button("Undo (u)", on_click=undo).props("dense flat")
-                    ui.button("Clear obj on frame", on_click=clear_here).props("dense flat")
-                    ui.switch("masks (m)", value=True, on_change=lambda e: (setattr(S, "show_masks", e.value), redraw()))
-                    ui.button("Propagate (p)", on_click=propagate).props("dense color=primary")
-                    ui.button("Save (s)", on_click=save).props("dense")
-                img = ui.interactive_image(on_mouse=on_mouse, events=["mousedown", "mouseup"], cross="#ffffff80").mark("frame") \
-                    .classes("w-full")
-                with ui.row().classes("items-center w-full no-wrap gap-2"):
-                    ui.button(icon="chevron_left", on_click=lambda: goto(S.frame - 1)).props("dense flat")
-                    slider = ui.slider(min=0, max=1, value=0, on_change=lambda e: (setattr(S, "frame", int(e.value)), redraw())) \
-                        .classes("grow").props("label")
-                    ui.button(icon="chevron_right", on_click=lambda: goto(S.frame + 1)).props("dense flat")
-                frame_info = ui.label("").classes("mono")
-                with ui.card().classes("w-full p-2 gap-1"):
-                    with ui.row().classes("items-center gap-2 w-full"):
-                        ui.label("Object timeline").classes("text-weight-bold")
-                        timeline_hint = ui.label("").classes("text-xs text-grey-7")
-                        ui.space()
-                        ui.label("propagate:").classes("text-xs text-grey-7")
-                        ui.button("all", on_click=lambda: include_only(S.store.objects if S.store else [])) \
-                            .props("dense flat size=sm").tooltip("include every object")
-                        ui.button("none", on_click=lambda: include_only([])).props("dense flat size=sm")
-                        ui.button("active only", on_click=lambda: include_only([S.active] if S.active else [])) \
-                            .props("dense flat size=sm")
-                        ui.button("in view", on_click=lambda: include_only(
-                            [o for o in S.store.objects if o in S.store.masks.get(S.frame, {})
-                             or S.frame in S.store.prompted_frames(o)] if S.store else [])) \
-                            .props("dense flat size=sm").tooltip("objects with a mask or prompt on this frame")
-                    with ui.element("div").classes("w-full").style("max-height:45vh;overflow-y:auto"):
-                        timeline_img = ui.interactive_image(on_mouse=on_timeline_mouse, events=["mousedown"]) \
-                            .classes("w-full").style("image-rendering:pixelated;cursor:pointer").mark("timeline")
-                    ui.label("cell brightness = mask area (vs. that object's largest) · white ticks = prompts · "
-                             "hatched = outside range · dim row = skipped by propagate · top strip = objects per frame") \
-                        .classes("text-xs text-grey-7")
+        with ui.tab_panels(tabs, value="Label", on_change=on_tab, animated=False).classes("w-full"):
+            with ui.tab_panel("Label").classes("p-0"):
+                with ui.row().classes("w-full no-wrap items-start gap-3 p-2"):
+                    # ---- left: source + clip + model ----
+                    with ui.column().classes("w-80 shrink-0 gap-1"):
+                        with ui.card().classes("w-full p-2 gap-1"):
+                            ui.label("Bag").classes("text-weight-bold")
+                            bag_select = ui.select(bag_options(), label=f"bags under {cfg.bag_root}").classes("w-full")
+                            bag_path = ui.input("…or path to bag dir / .mcap / .db3").classes("w-full").mark("bag_path")
+                            with ui.row().classes("gap-1"):
+                                ui.button("Open bag", on_click=open_bag).props("dense")
+                                ui.button(icon="refresh", on_click=lambda: bag_select.set_options(bag_options())) \
+                                    .props("dense flat").tooltip("rescan bag root")
+                            topic_select = ui.select({}, label="image topic", on_change=on_topic).classes("w-full").mark("topic")
+                            info_select = ui.select({"": "(none)"}, value="", label="camera_info topic (saved with clip)") \
+                                .classes("w-full")
+                            ui.label("message range (topic indices)").classes("text-xs text-grey-7")
+                            rng = ui.range(min=0, max=1, value={"min": 0, "max": 1},
+                                           on_change=lambda: update_clip_estimate()).props("label")
+                            with ui.row().classes("items-center gap-2"):
+                                stride = ui.number("stride", value=1, min=1, step=1, on_change=lambda: update_clip_estimate()) \
+                                    .classes("w-24")
+                                rotate_sw = ui.switch("rotate 180°", value=cfg.rotate_180) \
+                                    .tooltip("camera mounted upside down: frames are rotated when extracted")
+                            clip_est = ui.label("").classes("text-sm text-grey-8")
+                            ui.button("Extract clip", on_click=do_extract).props("dense color=primary")
+                        with ui.card().classes("w-full p-2 gap-1"):
+                            ui.label("Clips").classes("text-weight-bold")
+                            clip_select = ui.select(clip_options(), label=f"extracted under {cfg.labels_root}",
+                                                    on_change=on_clip_select).classes("w-full")
+                            ui.button("Write MP4", on_click=do_write_mp4).props("dense flat") \
+                                .tooltip("(re)write clip.mp4 in the clip dir (done automatically on extraction)")
+                        with ui.card().classes("w-full p-2 gap-1"):
+                            ui.label("SAM 2.1").classes("text-weight-bold")
+                            model_select = ui.select(list(MODELS), value=cfg.model, label="checkpoint").classes("w-full").mark("model")
+                            model_status = ui.label("not loaded").classes("mono")
+                            ui.button("Load model + clip", on_click=ensure_tracker).props("dense")
+                        ui.label("Landmark prompts / masks from a survey: Costmap tab").classes("text-xs text-grey-7 px-1")
 
-                @ui.refreshable
-                def prompted():
-                    if not S.store:
-                        return
-                    with ui.row().classes("gap-1 items-center"):
-                        ui.label("prompted frames:").classes("text-xs text-grey-7")
-                        for f in S.store.prompted_frames():
-                            ui.chip(str(f), on_click=lambda f=f: goto(f)).props(
-                                "dense clickable" + (" color=primary text-color=white" if f == S.frame else ""))
-                prompted()
-                ui.label(__doc__.split("\n\n", 1)[1]).classes("mono whitespace-pre text-grey-7")
-
-            # ---- right: objects ----
-            with ui.column().classes("w-80 shrink-0 gap-1"):
-                with ui.card().classes("w-full p-2 gap-1"):
-                    ui.label("New label class").classes("text-weight-bold")
-                    class_select = ui.select(list(S.classes), value=S.new_class, label="pick, or type a new class + Enter",
-                                             with_input=True, new_value_mode="add-unique", on_change=on_new_class) \
-                        .props("dense").classes("w-full").mark("new_class")
-                    with ui.row().classes("gap-1"):
-                        ui.button("New thing (n)", on_click=lambda: new_object(THING)).props("dense") \
-                            .tooltip("a countable object: its own instance (#id)")
-                        ui.button("New stuff (t)", on_click=lambda: new_object(STUFF)).props("dense outline") \
-                            .tooltip("an uncountable region of the class: no instance id; all regions of a "
-                                     "stuff class are merged per frame on export")
-                    kinds_hint = ui.label("").classes("text-xs text-grey-7")
-
-                @ui.refreshable
-                def objects_panel():
-                    if not S.store:
-                        return
-                    n = len(S.clip)
-                    for o in sorted(S.store.objects.values(), key=lambda o: o.id):
-                        r, g, b = S.store.color(o.id)
-                        active = o.id == S.active
-                        with ui.card().classes("w-full p-1 gap-0" + (" bg-blue-1" if active else "")) \
-                                .on("click", lambda oid=o.id: select_object(oid)):
-                            with ui.row().classes("items-center gap-1 no-wrap w-full"):
-                                ui.element("div").style(f"width:14px;height:14px;border-radius:3px;"
-                                                        f"background:rgb({r},{g},{b})")
-                                if S.store.is_stuff(o.id):
-                                    ui.badge("stuff", color="grey-7").tooltip(
-                                        f"region {o.id} of a stuff class (no instance on export)")
-                                else:
-                                    ui.label(f"#{o.id}").classes("text-weight-bold")
-                                ui.select(list(S.store.categories), value=o.category, with_input=True,
-                                          new_value_mode="add-unique",
-                                          on_change=lambda e, o=o: set_object_class(o, e.value)) \
-                                    .props("dense borderless").classes("w-28")
-                                ui.label(f"{S.store.coverage(o.id)}/{n}").classes("text-xs text-grey-7") \
-                                    .tooltip("frames with a mask")
+                    # ---- centre: frame ----
+                    with ui.column().classes("grow gap-1 min-w-0"):
+                        with ui.row().classes("items-center gap-2 w-full"):
+                            ui.toggle(["+ point", "- point"], value=S.click_mode,
+                                      on_change=lambda e: setattr(S, "click_mode", e.value)).props("dense")
+                            ui.label("drag = box · shift+click = negative").classes("text-xs text-grey-7")
+                            ui.space()
+                            ui.button("Undo (u)", on_click=undo).props("dense flat")
+                            ui.button("Clear obj on frame", on_click=clear_here).props("dense flat")
+                            ui.switch("masks (m)", value=True, on_change=lambda e: (setattr(S, "show_masks", e.value), redraw()))
+                            ui.button("Propagate (p)", on_click=propagate).props("dense color=primary")
+                            ui.button("Save (s)", on_click=save).props("dense")
+                        img = ui.interactive_image(on_mouse=on_mouse, events=["mousedown", "mouseup"], cross="#ffffff80").mark("frame") \
+                            .classes("w-full")
+                        with ui.row().classes("items-center w-full no-wrap gap-2"):
+                            ui.button(icon="chevron_left", on_click=lambda: goto(S.frame - 1)).props("dense flat")
+                            slider = ui.slider(min=0, max=1, value=0, on_change=lambda e: (setattr(S, "frame", int(e.value)), redraw())) \
+                                .classes("grow").props("label")
+                            ui.button(icon="chevron_right", on_click=lambda: goto(S.frame + 1)).props("dense flat")
+                        frame_info = ui.label("").classes("mono")
+                        with ui.card().classes("w-full p-2 gap-1"):
+                            with ui.row().classes("items-center gap-2 w-full"):
+                                ui.label("Object timeline").classes("text-weight-bold")
+                                timeline_hint = ui.label("").classes("text-xs text-grey-7")
                                 ui.space()
-                                ui.checkbox(value=o.id not in S.excluded,
-                                            on_change=lambda e, oid=o.id: set_included([oid], e.value)) \
-                                    .props("dense size=xs").tooltip("include in propagation (i)")
-                                ui.button(icon="delete", on_click=lambda oid=o.id: delete_object(oid)) \
+                                ui.label("propagate:").classes("text-xs text-grey-7")
+                                ui.button("all", on_click=lambda: include_only(S.store.objects if S.store else [])) \
+                                    .props("dense flat size=sm").tooltip("include every object")
+                                ui.button("none", on_click=lambda: include_only([])).props("dense flat size=sm")
+                                ui.button("active only", on_click=lambda: include_only([S.active] if S.active else [])) \
                                     .props("dense flat size=sm")
-                            lo, hi = S.store.frame_range(o.id)
-                            elo, ehi = S.store.effective_range(o.id)
-                            rtxt = f"frames {lo}–{hi}" if o.frame_range else f"frames all (0–{n - 1})"
-                            if (elo, ehi) != (lo, hi):
-                                rtxt += f" → {elo}–{ehi} (prompts)"
-                            with ui.row().classes("items-center gap-0 no-wrap w-full"):
-                                ui.label(rtxt) \
-                                    .classes("text-xs " + ("text-primary" if o.frame_range else "text-grey-7")) \
-                                    .tooltip("range this object is tracked over; masks outside it are dropped "
-                                             "on propagate")
-                                ui.space()
-                                ui.button("[ here", on_click=lambda oid=o.id: set_range_end(oid, "lo")) \
-                                    .props("dense flat size=sm no-caps").tooltip("range starts at this frame ([)")
-                                ui.button("here ]", on_click=lambda oid=o.id: set_range_end(oid, "hi")) \
-                                    .props("dense flat size=sm no-caps").tooltip("range ends at this frame (])")
-                                ui.button(icon="close", on_click=lambda oid=o.id: set_range_end(oid, "clear")) \
-                                    .props("dense flat size=sm").tooltip("whole clip (x)")
-                            ui.input(placeholder="tag (open-set name / notes)", value=o.tag,
-                                     on_change=lambda e, o=o: (setattr(o, "tag", e.value), setattr(S.store, "dirty", True))) \
-                                .props("dense").classes("w-full")
-                with ui.scroll_area().classes("w-full h-[70vh]"):
-                    objects_panel()
+                                ui.button("in view", on_click=lambda: include_only(
+                                    [o for o in S.store.objects if o in S.store.masks.get(S.frame, {})
+                                     or S.frame in S.store.prompted_frames(o)] if S.store else [])) \
+                                    .props("dense flat size=sm").tooltip("objects with a mask or prompt on this frame")
+                            with ui.element("div").classes("w-full").style("max-height:45vh;overflow-y:auto"):
+                                timeline_img = ui.interactive_image(on_mouse=on_timeline_mouse, events=["mousedown"]) \
+                                    .classes("w-full").style("image-rendering:pixelated;cursor:pointer").mark("timeline")
+                            ui.label("cell brightness = mask area (vs. that object's largest) · white ticks = prompts · "
+                                     "hatched = outside range · dim row = skipped by propagate · top strip = objects per frame") \
+                                .classes("text-xs text-grey-7")
+
+                        @ui.refreshable
+                        def prompted():
+                            if not S.store:
+                                return
+                            with ui.row().classes("gap-1 items-center"):
+                                ui.label("prompted frames:").classes("text-xs text-grey-7")
+                                for f in S.store.prompted_frames():
+                                    ui.chip(str(f), on_click=lambda f=f: goto(f)).props(
+                                        "dense clickable" + (" color=primary text-color=white" if f == S.frame else ""))
+                        prompted()
+                        ui.label(__doc__.split("\n\n", 1)[1]).classes("mono whitespace-pre text-grey-7")
+
+                    # ---- right: objects ----
+                    with ui.column().classes("w-80 shrink-0 gap-1"):
+                        with ui.card().classes("w-full p-2 gap-1"):
+                            ui.label("New label class").classes("text-weight-bold")
+                            class_select = ui.select(list(S.classes), value=S.new_class, label="pick, or type a new class + Enter",
+                                                     with_input=True, new_value_mode="add-unique", on_change=on_new_class) \
+                                .props("dense").classes("w-full").mark("new_class")
+                            with ui.row().classes("gap-1"):
+                                ui.button("New thing (n)", on_click=lambda: new_object(THING)).props("dense") \
+                                    .tooltip("a countable object: its own instance (#id)")
+                                ui.button("New stuff (t)", on_click=lambda: new_object(STUFF)).props("dense outline") \
+                                    .tooltip("an uncountable region of the class: no instance id; all regions of a "
+                                             "stuff class are merged per frame on export")
+                            kinds_hint = ui.label("").classes("text-xs text-grey-7")
+
+                        @ui.refreshable
+                        def objects_panel():
+                            if not S.store:
+                                return
+                            n = len(S.clip)
+                            for o in sorted(S.store.objects.values(), key=lambda o: o.id):
+                                r, g, b = S.store.color(o.id)
+                                active = o.id == S.active
+                                with ui.card().classes("w-full p-1 gap-0" + (" bg-blue-1" if active else "")) \
+                                        .on("click", lambda oid=o.id: select_object(oid)):
+                                    with ui.row().classes("items-center gap-1 no-wrap w-full"):
+                                        ui.element("div").style(f"width:14px;height:14px;border-radius:3px;"
+                                                                f"background:rgb({r},{g},{b})")
+                                        if S.store.is_stuff(o.id):
+                                            ui.badge("stuff", color="grey-7").tooltip(
+                                                f"region {o.id} of a stuff class (no instance on export)")
+                                        else:
+                                            ui.label(f"#{o.id}").classes("text-weight-bold")
+                                        ui.select(list(S.store.categories), value=o.category, with_input=True,
+                                                  new_value_mode="add-unique",
+                                                  on_change=lambda e, o=o: set_object_class(o, e.value)) \
+                                            .props("dense borderless").classes("w-28")
+                                        ui.label(f"{S.store.coverage(o.id)}/{n}").classes("text-xs text-grey-7") \
+                                            .tooltip("frames with a mask")
+                                        ui.space()
+                                        ui.checkbox(value=o.id not in S.excluded,
+                                                    on_change=lambda e, oid=o.id: set_included([oid], e.value)) \
+                                            .props("dense size=xs").tooltip("include in propagation (i)")
+                                        ui.button(icon="delete", on_click=lambda oid=o.id: delete_object(oid)) \
+                                            .props("dense flat size=sm")
+                                    lo, hi = S.store.frame_range(o.id)
+                                    elo, ehi = S.store.effective_range(o.id)
+                                    rtxt = f"frames {lo}–{hi}" if o.frame_range else f"frames all (0–{n - 1})"
+                                    if (elo, ehi) != (lo, hi):
+                                        rtxt += f" → {elo}–{ehi} (prompts)"
+                                    with ui.row().classes("items-center gap-0 no-wrap w-full"):
+                                        ui.label(rtxt) \
+                                            .classes("text-xs " + ("text-primary" if o.frame_range else "text-grey-7")) \
+                                            .tooltip("range this object is tracked over; masks outside it are dropped "
+                                                     "on propagate")
+                                        ui.space()
+                                        ui.button("[ here", on_click=lambda oid=o.id: set_range_end(oid, "lo")) \
+                                            .props("dense flat size=sm no-caps").tooltip("range starts at this frame ([)")
+                                        ui.button("here ]", on_click=lambda oid=o.id: set_range_end(oid, "hi")) \
+                                            .props("dense flat size=sm no-caps").tooltip("range ends at this frame (])")
+                                        ui.button(icon="close", on_click=lambda oid=o.id: set_range_end(oid, "clear")) \
+                                            .props("dense flat size=sm").tooltip("whole clip (x)")
+                                    ui.input(placeholder="tag (open-set name / notes)", value=o.tag,
+                                             on_change=lambda e, o=o: (setattr(o, "tag", e.value), setattr(S.store, "dirty", True))) \
+                                        .props("dense").classes("w-full")
+                        with ui.scroll_area().classes("w-full h-[70vh]"):
+                            objects_panel()
+            with ui.tab_panel("Costmap").classes("p-0"):
+                show_costmap = costmap_tab.build(S, cfg, costmap_tab.Hooks(job=job, goto=goto, after_seed=after_seed,
+                                                                           notify_err=notify_err))
 
         ui.timer(1.0, lambda: update_timeline() if S.busy == "propagating" else None)
         refresh_classes()
@@ -747,7 +777,22 @@ def build(cfg: Config):
 
     @app.on_shutdown
     def _save_on_exit():
-        if S and S.store and S.store.dirty:
+        if S and S.store and S.store.needs_full_save:
             S.store.save(S.tracker.model_id if S.tracker else "")
+
+    async def _autosave_loop():
+        """Server-side checkpoint loop (keeps going with no browser tab open): JSON only, in a worker thread."""
+        while True:
+            await asyncio.sleep(cfg.autosave_sec)
+            st = S.store if S else None
+            if st is None or not st.dirty:
+                continue
+            try:
+                await run.io_bound(st.autosave, S.tracker.model_id if S.tracker else "")
+            except Exception as e:  # never let a failed checkpoint take the app down
+                print(f"[labeler] autosave failed: {type(e).__name__}: {e}", flush=True)
+
+    if cfg.autosave_sec > 0:
+        app.on_startup(lambda: asyncio.create_task(_autosave_loop()))
 
     return index

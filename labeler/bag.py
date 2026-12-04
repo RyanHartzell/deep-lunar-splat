@@ -80,6 +80,24 @@ def index_topic(bag: Path, topic: str) -> np.ndarray:
         return np.fromiter((t for _, t, _ in r.messages(connections=conns)), dtype=np.int64)
 
 
+def index_stamps(bag: Path, topic: str) -> tuple[np.ndarray, np.ndarray]:
+    """(header stamps, log times) in ns of every message on `topic`, in bag order, without deserializing: for
+    messages that start with a std_msgs/Header (Image, CompressedImage, ...) the stamp is the first 8 CDR bytes
+    after the 4-byte encapsulation header."""
+    stamps, logs = [], []
+    with open_reader(bag) as r:
+        conns = [c for c in r.connections if c.topic == topic]
+        if not conns:
+            raise KeyError(f"topic {topic!r} not in {bag}")
+        for _, t, raw in r.messages(connections=conns):
+            dt = "<i4" if raw[1] & 1 else ">i4"  # encapsulation id: odd = little endian
+            sec = int(np.frombuffer(raw, dt, 1, 4)[0])
+            nsec = int(np.frombuffer(raw, dt.replace("i", "u"), 1, 8)[0])
+            stamps.append(sec * 10**9 + nsec)
+            logs.append(t)
+    return np.asarray(stamps, np.int64), np.asarray(logs, np.int64)
+
+
 def decode_image(msg, msgtype: str) -> np.ndarray:
     """sensor_msgs Image / CompressedImage -> HxWx3 uint8 RGB."""
     if msgtype.endswith("CompressedImage"):
