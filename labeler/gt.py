@@ -53,6 +53,12 @@ class TfConfig:
     # through the URDF) to the true one: R_world_base = R_world_base_designed · Δ. See imu_calib.py.
     base_correction_rpy_deg: list | None = None
     base_frame: str = "base_link"
+    # extra identity edges "a=b" (e.g. realsense_front_link=realsense_link: URDF mount link = driver's camera root)
+    aliases: list = field(default_factory=list)
+    # rig calibration (python -m rigcalib): None = <rover bag dir>/rig_calib.json if present. It supplies Δ, the
+    # camera mount correction, the camera clock offset, aliases and the marker link for every field left at None.
+    rig_calib: Path | None = None
+    use_rig_calib: bool = True
 
 
 def build_tf(clip: Clip, cfg: TfConfig) -> tuple[TfGraph, dict]:
@@ -70,6 +76,15 @@ def build_tf(clip: Clip, cfg: TfConfig) -> tuple[TfGraph, dict]:
     g = TfGraph()
     res = load_bag_tf(g, rover, (lt0, lt1))
     info["rover_bag"] = str(rover)
+    cal = None
+    if cfg.use_rig_calib:
+        from rigcalib import RigCalib, find_calib
+        cp = Path(cfg.rig_calib) if cfg.rig_calib else find_calib(rover)
+        if cp is not None:
+            cal = RigCalib.load(cp)
+            info["rig_calib_path"] = str(cp)
+            info["notes"].append(cal.summary())
+    info["rig_calib"] = cal
     info["counts"] = res["counts"]
     clip_bag = Path(clip.meta["bag"])
     if clip_bag != rover:
@@ -90,15 +105,26 @@ def build_tf(clip: Clip, cfg: TfConfig) -> tuple[TfGraph, dict]:
         info["urdf"] = "none (bag TF only)"
     cam = cfg.camera_frame or fr[0]["frame_id"]
     info["camera_frame"] = cam
+    extra = list(cfg.aliases or []) + [a for a in (cal.aliases if cal else []) if a not in (cfg.aliases or [])]
+    for a in extra:
+        if "=" not in a:
+            raise ValueError(f"alias {a!r} is not of the form frame_a=frame_b")
+        x, y = (t.strip() for t in a.split("=", 1))
+        g.add_alias(x, y)
+    info["extra_aliases"] = [a.replace("=", " ≡ ") for a in extra]
     bodies = world_children(g, cfg.world)
-    body = cfg.mocap_body or (bodies[0] if bodies else None)
-    marker = cfg.marker_link or guess_marker_link(links or sorted(g.frames))
+    body = cfg.mocap_body or (cal.mocap_body if cal and cal.mocap_body else None) or (bodies[0] if bodies else None)
+    marker = cfg.marker_link or (cal.marker_link if cal and cal.marker_link else None) \
+        or guess_marker_link(links or sorted(g.frames))
     info["mocap_bodies"], info["marker_candidates"] = bodies, [l for l in (links or sorted(g.frames))]
     info["alias"] = None
     if body and marker and body != marker and g.path(body, cam) is None:
         g.add_alias(body, marker)
         info["alias"] = f"{body} ≡ {marker}"
     corr = cfg.base_correction_rpy_deg
+    if corr is None and cal is not None:
+        corr = cal.base_correction_rpy_deg
+    info["base_correction_rpy_deg"] = corr
     if corr is not None and any(abs(float(v)) > 0 for v in corr):
         if not info["alias"]:
             raise LookupError("a base correction needs the mocap body ≡ marker link alias (set both)")
@@ -130,13 +156,19 @@ FLIP_Z180 = np.diag([-1.0, -1.0, 1.0, 1.0])  # 180 deg about the optical (z) axi
 
 class ClipGeometry:
     """Per-frame pose of the *raw* camera (the one camera_info / depth describe) in the world, and projection into
-    the clip's (possibly rotated) frames. `flipped`: the raw camera is the TF camera frame rolled 180 deg."""
+    the clip's (possibly rotated) frames.
 
-    def __init__(self, clip: Clip, g: TfGraph, world: str, cam_frame: str, camera_info: dict, flipped: bool = False):
+    `cam_corr` (4x4): T_world_rawcam = T_world_camframe · cam_corr (rig calibration's camera mount correction;
+    `flipped` = the legacy 180 deg roll). `time_offset_ns`: camera header stamp + offset = TF (mocap) time."""
+
+    def __init__(self, clip: Clip, g: TfGraph, world: str, cam_frame: str, camera_info: dict, flipped: bool = False,
+                 cam_corr: np.ndarray | None = None, time_offset_ns: int = 0):
         self.clip, self.g, self.world, self.cam_frame, self.flipped = clip, g, world, cam_frame, flipped
+        self.C = np.asarray(cam_corr, float) if cam_corr is not None else (FLIP_Z180 if flipped else np.eye(4))
+        self.time_offset_ns = int(time_offset_ns)
         self.stamps = np.array([f["stamp_ns"] for f in clip.frames], np.int64)
-        T, self.valid = g.lookup(world, cam_frame, self.stamps)
-        self.T_wc = T @ FLIP_Z180 if flipped else T   # T_world_rawcam per frame
+        T, self.valid = g.lookup(world, cam_frame, self.stamps + self.time_offset_ns)
+        self.T_wc = T @ self.C   # T_world_rawcam per frame
         self.T_cw = inv_T(self.T_wc)
         self.info = camera_info
         self.K = np.asarray(camera_info["K"], float).reshape(3, 3)
@@ -183,11 +215,34 @@ def build_geometry(clip: Clip, cfg: TfConfig) -> tuple[ClipGeometry, dict]:
     if not info["ok"]:
         raise LookupError(info["path"] + ". Connected groups: " +
                           " | ".join(", ".join(c) for c in info.get("components", [])))
-    flipped = cfg.camera_flipped if cfg.camera_flipped is not None else clip.rotation_deg == 180
-    geom = ClipGeometry(clip, g, cfg.world, info["camera_frame"], color_camera_info(clip), flipped)
-    info["flipped"] = flipped
+    geom = ClipGeometry(clip, g, cfg.world, info["camera_frame"], color_camera_info(clip), *camera_model(clip, cfg, info))
     info["valid_frames"] = int(geom.valid.sum())
     return geom, info
+
+
+def camera_model(clip: Clip, cfg: TfConfig, info: dict) -> tuple[bool, np.ndarray | None, int]:
+    """(flipped, cam_corr, time_offset_ns) for ClipGeometry. An explicit cfg.camera_flipped wins; otherwise the rig
+    calibration's measured mount correction and clock offset; otherwise the legacy guess (flipped for 180° clips)."""
+    cal = info.get("rig_calib")
+    off = 0
+    if cal is not None:
+        if cal.camera_frame and cal.camera_frame != info["camera_frame"]:
+            info["notes"].append(f"rig calib is for {cal.camera_frame}, not {info['camera_frame']}: mount/clock not applied")
+            cal = None
+        else:
+            off = cal.offset_ns("camera_color")
+    info["camera_time_offset_ms"] = off / 1e6
+    if cfg.camera_flipped is not None:
+        info["flipped"], info["camera_model"] = cfg.camera_flipped, "manual"
+        return cfg.camera_flipped, None, off
+    if cal is not None:
+        C = cal.camera_correction()
+        info["flipped"] = cal.camera_correction_deg > 90
+        info["camera_model"] = f"rig calib ({cal.camera_correction_deg:.1f} deg vs TF)"
+        return info["flipped"], C, off
+    flipped = clip.rotation_deg == 180
+    info["flipped"], info["camera_model"] = flipped, "guess (180° clip)" if flipped else "guess"
+    return flipped, None, 0
 
 
 def shape_samples(lm: Landmark, r: float) -> np.ndarray:
@@ -345,9 +400,9 @@ def seed_backprojection(geom: ClipGeometry, landmarks: list[Landmark], radius_of
                 prompts.append(Prompt(f, 0, "box", [float(x0), float(y0), float(x1), float(y1)], source=SOURCE_BACKPROJ))
             if "point" in p.prompt or not prompts:
                 prompts.append(Prompt(f, 0, "point", [float(v.uv[f, 0]), float(v.uv[f, 1])], source=SOURCE_BACKPROJ))
-        lo, hi = min(fr[0], *keys), max(fr[1], *keys)
         seeds.append(SeedObject(CLASS_FOR_KIND.get(v.lm.kind, "unknown"), prompts, tag=v.lm.name,
-                                meta={"landmark": v.lm.name, "method": SOURCE_BACKPROJ}, frame_range=[lo, hi]))
+                                meta={"landmark": v.lm.name, "method": SOURCE_BACKPROJ,
+                                      "in_view": [int(min(fr[0], *keys)), int(max(fr[1], *keys))]}))
         rep.seeded.append(v.lm.name)
     return seeds, rep
 
@@ -399,9 +454,9 @@ def depth_masks_for_frame(geom: ClipGeometry, depth: DepthSource, d: np.ndarray,
         return {}
     T = geom.T_wc[f]
     if depth_stamp is not None and abs(int(depth_stamp) - int(geom.stamps[f])) > 1_000_000:
-        Td, ok = geom.g.lookup(geom.world, geom.cam_frame, [depth_stamp])
+        Td, ok = geom.g.lookup(geom.world, geom.cam_frame, [int(depth_stamp) + geom.time_offset_ns])
         if ok[0]:
-            T = Td[0] @ FLIP_Z180 if geom.flipped else Td[0]
+            T = Td[0] @ geom.C
     pw = apply_T(T, al.pts)
     out = {}
     for v in views:
@@ -472,7 +527,6 @@ def seed_depth(geom: ClipGeometry, landmarks: list[Landmark], radius_of, p: Seed
         if output == "masks":
             seeds.append(SeedObject(CLASS_FOR_KIND.get(v.lm.kind, "unknown"), [], tag=v.lm.name,
                                     meta={"landmark": v.lm.name, "method": SOURCE_DEPTH},
-                                    frame_range=[int(fs[0]), int(fs[-1])],
                                     masks={int(f): fm[f].rle for f in fs}))
         else:
             # best keyframes: big masks that don't touch the image border
@@ -485,9 +539,7 @@ def seed_depth(geom: ClipGeometry, landmarks: list[Landmark], radius_of, p: Seed
                 prompts.append(Prompt(f, 0, "box", [float(x0), float(y0), float(x1), float(y1)], source=SOURCE_DEPTH))
                 prompts.append(Prompt(f, 0, "point", [float(fm[f].interior[0]), float(fm[f].interior[1])],
                                       source=SOURCE_DEPTH))
-            fr = _visible_range(v, p) or (int(fs[0]), int(fs[-1]))
             seeds.append(SeedObject(CLASS_FOR_KIND.get(v.lm.kind, "unknown"), prompts, tag=v.lm.name,
-                                    meta={"landmark": v.lm.name, "method": SOURCE_DEPTH},
-                                    frame_range=[min(fr[0], int(fs[0])), max(fr[1], int(fs[-1]))]))
+                                    meta={"landmark": v.lm.name, "method": SOURCE_DEPTH}))
         rep.seeded.append(v.lm.name)
     return seeds, rep

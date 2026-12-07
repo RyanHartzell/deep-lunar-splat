@@ -97,7 +97,8 @@ class _Writer:
 
 def _hud(img: np.ndarray, i: int, n: int, frame: dict, count: int):
     t = (frame["stamp_ns"] - frame.get("_t0", frame["stamp_ns"])) / 1e9
-    s = f"frame {i}/{n - 1}  bag {frame['bag_idx']}  t={t:7.2f}s  {count} obj"
+    src = f"bag {frame['bag_idx']}" if "bag_idx" in frame else f"video {frame.get('video_idx', '?')}"
+    s = f"frame {i}/{n - 1}  {src}  t={t:7.2f}s  {count} obj"
     org = (8, img.shape[0] - 10)
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)

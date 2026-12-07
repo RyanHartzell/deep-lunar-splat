@@ -14,14 +14,14 @@ import shutil
 import threading
 import time
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import cv2
 import numpy as np
 from pycocotools import mask as mask_utils
 
-from .clip import Clip
+from .clip import Clip, source_index
 from .prompts import Prompt, SeedObject
 
 UNKNOWN = "unknown"  # open-set bucket: distinct but unnamed features, told apart by `tag`
@@ -49,8 +49,13 @@ class LabelObject:
     category: str
     tag: str = ""          # free text; for `unknown` this names the open-set feature ("bright ejecta", ...)
     note: str = ""
-    frame_range: list[int] | None = None  # [first, last] clip frames it is tracked over (None = whole clip)
     # thing / stuff is a property of the class: see LabelStore.kind_of
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LabelObject":
+        """Ignores keys this version doesn't know (e.g. the per-object frame_range older sessions saved)."""
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in names})
 
 
 class LabelStore:
@@ -148,15 +153,13 @@ class LabelStore:
         return PALETTE[(oid - 1) % len(PALETTE)]
 
     def add_seeds(self, seeds: list[SeedObject]) -> list[int]:
-        """Create one object per seed with its prompts, frame range and any ready-made masks."""
+        """Create one object per seed with its prompts and any ready-made masks."""
         ids = []
         for s in seeds:
             o = self.new_object(s.category, s.tag, s.kind)
             for p in s.prompts:
                 p.obj_id = o.id
                 self.prompts.append(p)
-            if s.frame_range:
-                self.set_frame_range(o.id, *s.frame_range)
             for f, rle in s.masks.items():
                 self.masks.setdefault(int(f), {})[o.id] = rle
             if s.masks:
@@ -188,40 +191,6 @@ class LabelStore:
 
     def prompted_frames(self, oid: int | None = None) -> list[int]:
         return sorted({p.frame for p in self.prompts if p.obj_id in self.objects and (oid is None or p.obj_id == oid)})
-
-    # ---- frame ranges (where an object is visible / tracked) ----
-    def frame_range(self, oid: int) -> tuple[int, int]:
-        """The object's tracked range [lo, hi] as set (whole clip if unset). Propagation widens it to
-        cover the object's prompts; see `effective_range`."""
-        r = self.objects[oid].frame_range
-        n = len(self.clip)
-        return (0, n - 1) if not r else (max(0, int(r[0])), min(n - 1, int(r[1])))
-
-    def effective_range(self, oid: int) -> tuple[int, int]:
-        lo, hi = self.frame_range(oid)
-        pf = self.prompted_frames(oid)
-        return (min([lo] + pf), max([hi] + pf))
-
-    def set_frame_range(self, oid: int, lo: int | None = None, hi: int | None = None):
-        """Set one or both ends (others kept); ends are swapped if crossed. The whole clip clears it."""
-        cur_lo, cur_hi = self.frame_range(oid)
-        lo, hi = cur_lo if lo is None else int(lo), cur_hi if hi is None else int(hi)
-        n = len(self.clip)
-        lo, hi = sorted((max(0, min(n - 1, lo)), max(0, min(n - 1, hi))))
-        self.objects[oid].frame_range = None if (lo, hi) == (0, n - 1) else [lo, hi]
-        self.dirty = True
-
-    def clear_outside_range(self, oid: int) -> int:
-        """Drop the object's masks outside its effective range. Returns how many were dropped."""
-        lo, hi = self.effective_range(oid)
-        dropped = 0
-        for f, fm in self.masks.items():
-            if not lo <= f <= hi and fm.pop(oid, None) is not None:
-                dropped += 1
-        if dropped:
-            self.dirty = True
-            self.version += 1
-        return dropped
 
     # ---- masks ----
     def set_masks(self, frame: int, masks: dict[int, np.ndarray], replace: bool = True):
@@ -287,7 +256,7 @@ class LabelStore:
             saved = list(d.get("categories", []))  # saved order wins so category ids stay stable
             self.categories = saved + [c for c in self.categories if c not in saved]
             self.kinds = {c: k for c, k in d.get("category_kinds", {}).items() if k != THING}
-            self.objects = {int(o["id"]): LabelObject(**o) for o in d["objects"]}
+            self.objects = {int(o["id"]): LabelObject.from_dict(o) for o in d["objects"]}
             self.prompts = [Prompt.from_dict(p) for p in d["prompts"]]
         coco = self._read_json(self.coco_path)
         if coco is not None:
@@ -318,8 +287,9 @@ class LabelStore:
 
             cat_id = {c: i + 1 for i, c in enumerate(categories)}
             h, w = self.clip.size_hw
+            src_key = "video_idx" if self.clip.is_video else "bag_idx"
             images = [{"id": f["clip_idx"], "file_name": f"frames/{f['clip_idx']:06d}.jpg", "height": h, "width": w,
-                       "bag_idx": f["bag_idx"], "stamp_ns": f["stamp_ns"], "log_time_ns": f["log_time_ns"],
+                       src_key: source_index(f), "stamp_ns": f["stamp_ns"], "log_time_ns": f["log_time_ns"],
                        "frame_id": f["frame_id"]} for f in self.clip.frames]
             anns = []
 
@@ -344,7 +314,8 @@ class LabelStore:
                     merged = rles[0] if len(rles) == 1 else mask_utils.merge(rles, intersect=False)
                     merged = {"size": list(merged["size"]), "counts": merged["counts"].decode("ascii")}
                     add_ann(frame, merged, None, objects[oids[0]])
-            coco = {"info": {"bag": self.clip.meta["bag"], "topic": self.clip.meta["topic"], "model": model_id,
+            coco = {"info": {"source": self.clip.source, "bag": self.clip.meta.get("bag"),
+                             "topic": self.clip.meta.get("topic"), "video": self.clip.meta.get("video"), "model": model_id,
                              "open_set_category": UNKNOWN, "image_rotation_deg": self.clip.rotation_deg},
                     "categories": [{"id": i, "name": c, "isthing": int(kind_of(c) == THING)} for c, i in cat_id.items()],
                     "images": images, "annotations": anns}

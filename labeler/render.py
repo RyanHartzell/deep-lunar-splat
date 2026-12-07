@@ -63,9 +63,7 @@ def to_data_url(rgb: np.ndarray, quality: int = 88) -> str:
 # ---------------- object timeline heatmap ----------------
 TL_TARGET_W = 1200     # timeline image width in pixels (frames are stretched to roughly this)
 TL_LABEL_W = 110       # left margin for row labels
-TL_BG = (52, 52, 52)          # inside an object's tracked range, no mask
-TL_OUT = (22, 22, 22)         # outside its range (hatched)
-TL_HATCH = (40, 40, 40)
+TL_BG = (52, 52, 52)          # no mask on that frame
 
 
 @dataclass
@@ -91,11 +89,11 @@ class TimelineGeom:
 
 
 def timeline(n: int, rows: list[int], areas: dict[int, np.ndarray], colors: dict[int, tuple],
-             labels: dict[int, str], ranges: dict[int, tuple[int, int]], prompted: dict[int, list[int]],
+             labels: dict[int, str], prompted: dict[int, list[int]],
              excluded: set[int], active: int | None) -> tuple[np.ndarray, TimelineGeom]:
     """Objects x frames heatmap. Cell brightness = mask area relative to that object's largest mask;
-    white ticks = prompted frames; hatched = outside the object's tracked range; dimmed rows are left out
-    of propagation. The strip on top is the number of objects with a mask on each frame."""
+    white ticks = prompted frames; dimmed rows are left out of propagation. The strip on top is the number
+    of objects with a mask on each frame."""
     cw = max(1, round(TL_TARGET_W / max(n, 1)))
     rh = max(12, min(26, round(19 * (TL_LABEL_W + n * cw) / 1000)))
     strip = rh * 2
@@ -115,14 +113,10 @@ def timeline(n: int, rows: list[int], areas: dict[int, np.ndarray], colors: dict
             img[strip - h:strip, xs[f]:xs[f] + cw] = (255, 190, 60)
     _text_small(img, f"objs/frame <={cmax}", (4, strip - 3), (200, 200, 200))
 
-    hatch = ((np.add.outer(np.arange(rh), np.arange(W)) // 3) % 3 == 0)
     for r, oid in enumerate(rows):
         y0 = top + r * (rh + 1)
         row = img[y0:y0 + rh]
-        lo, hi = ranges.get(oid, (0, n - 1))
-        row[:, TL_LABEL_W:] = TL_OUT
-        row[hatch[:, :W] & (np.arange(W) >= TL_LABEL_W)[None, :]] = TL_HATCH
-        row[:, xs[lo]:xs[hi] + cw] = TL_BG
+        row[:, TL_LABEL_W:] = TL_BG
         a = areas.get(oid, np.zeros(n, np.float32))
         amax = float(a.max()) if a.size else 0.0
         col = np.array(colors.get(oid, (255, 255, 255)), np.float32)

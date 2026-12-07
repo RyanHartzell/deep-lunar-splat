@@ -1,6 +1,7 @@
 # Rosbag SAM 2 labeler
 
-Label rocks, craters, and open-set "unknown" features in camera streams from ROS 2 Jazzy bags.
+Label rocks, craters, and open-set "unknown" features in camera streams from ROS 2 Jazzy bags, or in plain videos
+(third-party views of the test bed, not synced to rover data).
 You prompt objects by clicking or drawing boxes, SAM 2.1 (transformers `Sam2VideoModel`) tracks them
 through the clip, and the masks are saved as COCO RLE with each frame's bag timestamps, so the later
 embedding / vocabulary pipeline doesn't need the bag.
@@ -23,8 +24,9 @@ is recommended (8 GB is enough, frames and tracking state are kept in CPU RAM).
 
 ## Run
 ```bash
-python -m labeler               # http://127.0.0.1:8080, scans ./data/rosbags/, writes ./data/labels/ (relative to cwd)
-python -m labeler --classes rock crater --model base-plus --bag-root /path/to/bags
+python -m labeler               # http://127.0.0.1:8080, writes ./data/labels/ (relative to cwd)
+python -m labeler --classes rock crater --model base-plus --bag-root /path/to/bags   # pickers start in bag-root
+python -m labeler --video-max-width 1920 --prop-frames 30   # video downscale, default propagation window
 python -m labeler --no-rotate   # don't rotate frames 180° (default rotates: our camera is mounted upside down)
 python -m labeler --survey-root /path/to/surveys --survey /path/to/surveys/<layout> --urdf robot.urdf   # Costmap tab
 
@@ -33,13 +35,24 @@ python -m labeler.synthetic data/rosbags/synthetic_lunar --frames 60
 ```
 
 ## Workflow
-1. **Bag**: pick one under `--bag-root` or paste a path (dir with `metadata.yaml`, or `.mcap` / `.db3`), then click
-   *Open bag*. Any `sensor_msgs/Image` (rgb8, bgr8, mono8/16, bayer, rgba) or `CompressedImage` topic works.
-2. **Clip**: choose a message range + stride, then *Extract clip*. The estimate shows SAM 2's CPU RAM cost
-   (~12 MB/frame), so keep clips to a few hundred frames. Re-opening the same range reuses the extraction.
-   With *rotate 180°* on (the default), frames are rotated as they're extracted, so everything downstream
-   (prompts, masks, COCO, mp4) is in the upright image. Rotated clip dirs end in `_r180`. Extraction also
-   writes `clip.mp4`; *Write MP4* in the Clips card (re)writes it for an older clip.
+0. **Start page** (also the home button / title in the header): continue a session (every clip under
+   `--labels-root`, newest first; click a row, or open a clip dir elsewhere), or start one from
+   - *MastCam bag*: a ROS 2 bag;
+   - *video*: one MP4 / MOV / MKV ... (no rover data, so the Costmap tab is disabled for it);
+   - *MastCam + Rosey bag + costmap*: the MastCam bag, the rover bag (/tf, mocap pose, /robot_description; filled
+     in from the sibling bag with the same start time), a landmark survey and optionally a URDF. The Costmap tab
+     loads the survey and, when you open it on a clip, TF through that rover bag.
+   Paths are typed with shell-like completion (Tab accepts the grey suggestion) or picked with the folder button.
+   The setup is saved in each new clip's `session.json`, so reopening the session restores it.
+1. **Source**: for a bag pick the image topic (any `sensor_msgs/Image` (rgb8, bgr8, mono8/16, bayer, rgba) or
+   `CompressedImage`); for a video, frames are numbered from 0 and the first / last frames of the range are
+   previewed. Sessions reopened from the start page offer *Load topics* to extract more clips from their bag.
+2. **Clip**: choose a range (slider, or type *first* / *last*) + stride, then *Extract clip*. The estimate shows SAM
+   2's CPU RAM cost (~12 MB/frame), so keep clips to a few hundred frames. Re-opening the same range reuses the
+   extraction. With *rotate 180°* on (the default for bags; off for videos), frames are rotated as they're
+   extracted, so everything downstream (prompts, masks, COCO, mp4) is in the upright image. Rotated clip dirs end
+   in `_r180`. Video frames wider than *max width* (default 1920) are downscaled (dir suffix `_w1920`). Extraction
+   also writes `clip.mp4`; *Write MP4* in the Sessions card (re)writes it for an older clip.
 3. **Label**: pick a class from the dropdown, or type a new class name and press Enter (it stays in the dropdown for
    later objects and clips this session). Then either
    - *New thing* (`n`): a countable object, its own instance (`#id`), e.g. one rock; or
@@ -50,28 +63,31 @@ python -m labeler.synthetic data/rosbags/synthetic_lunar --frames 60
    You can change or retype an object's class on its card, but only to a class of the same kind. On the frame: click = positive point, shift+click = negative,
    drag = box (a box works much better than one point for rocks with highlights). Only the selected object's
    prompts are drawn; every object's mask is. Each edit re-segments the current frame.
-4. **Propagate** (`p`): tracks each *included* object (checkbox on its card) from all its prompted frames over
-   its *frame range* (default the whole clip), then autosaves. Masks of excluded objects are left as they were;
-   an object's masks outside its range are dropped. To fix drift, go to the bad frame, add points or a box there,
-   and propagate again, e.g. with *active only* so just that object is re-tracked.
-   - **Frame ranges**: for objects that are only in view for part of the clip (a forward-facing camera driving past
-     them), set where it enters with `[` and where it leaves with `]` (or shift+click its row in the timeline);
-     `x` clears the range. The range always grows to cover the object's prompts, and a prompt added outside it
-     extends it. Saved per object as `frame_range` in `labels.json`.
+4. **Propagate** (`p`): tracks the *included* objects (checkbox on its card; *all / none / active only / in view*
+   above the timeline) over a **window** of frames: *frames* N (0 = to the clip's end) *forward*, *backward* or
+   *both* ways from the current frame (`w` cycles the direction), shown as the dashed band on the timeline. Each
+   object starts from its prompts inside the window and, with *seed from masks here* (on by default), from its mask
+   on the current frame when it has no prompts there. Its masks inside the window are replaced; masks outside
+   the window and of objects that weren't tracked are kept. Then it saves. So you can work in short stretches:
+   prompt, propagate 30 frames, check them, fix a bad frame with a click (and propagate from there), or step to the
+   last good frame and propagate the next 30 from its masks. With N = 0 and *both*, it is the old whole-clip
+   propagation from all prompts.
    - **Object timeline**: heatmap of objects x frames under the frame view. Brightness = mask area, white ticks =
-     prompts, hatched = outside the range, dimmed rows = excluded, top strip = objects per frame. Click a cell to
-     jump to that frame and object. *all / none / active only / in view* set which objects propagate.
+     prompts, dimmed rows = excluded, top strip = objects per frame. Click a cell to jump to that frame and object.
 
 COCO category ids follow the order classes were first used in a clip (new ones are appended), so they can differ
 between clips. Merge clips by category *name*.
 
 Keys: `a`/`d` or arrows (shift = ±10), `n` new thing, `t` new stuff, `u` undo prompt, `p` propagate, `s` save, `m` masks on/off,
-`[` / `]` range start / end at this frame, `x` clear range, `i` include / exclude the active object.
+`w` window direction, `i` include / exclude the active object.
 
-## Output (`data/labels/<bag>/<topic>/<first>-<last>_s<stride>/`)
+Older sessions load as before; the per-object `frame_range` they saved is ignored (and dropped on the next save).
+
+## Output (`data/labels/<bag>/<topic>/<first>-<last>_s<stride>/`, videos: `data/labels/<dir>__<stem>/video/<first>-<last>_s<stride>[_w<width>]/`)
 | File | Contents |
 |---|---|
-| `clip.json` | bag, topic, `image_rotation_deg`, *raw* camera_info (K, D, P), per frame: `bag_idx`, header `stamp_ns`, `log_time_ns`, `frame_id` |
+| `clip.json` | `source` (bag / video), bag + topic + *raw* camera_info (K, D, P) or video path, `image_rotation_deg`, per frame: `bag_idx`, header `stamp_ns`, `log_time_ns`, `frame_id` (bags) or `video_idx` + presentation time as `stamp_ns` (videos) |
+| `session.json` | how the session was set up on the start page (mode; rover bag, survey, URDF) |
 | `frames/000000.jpg` | decoded RGB frames (JPEG q95), rotated if `image_rotation_deg` = 180 |
 | `clip.mp4` | the same frames, H.264 / yuv420p at the clip's real frame rate (ffmpeg; falls back to OpenCV mp4v without it) |
 | `annotations.json` | COCO: `categories` (with `isthing`), `images` (with stamps), `annotations` (`track_id`, `category_id`, `isthing`, `tag`, RLE, bbox). Stuff annotations have `track_id: null`, one per (frame, class, tag) |
@@ -83,8 +99,10 @@ camera_info describes the raw (upside-down) image. To project into a rotated cli
 `(u, v) -> (W-1-u, H-1-v)` (`prompts.rotate_uv_180`).
 
 ## Code
-`bag.py` rosbags reading/decoding · `clip.py` extraction + layout · `store.py` labels/COCO · `sam2_tracker.py`
-SAM 2 session · `prompts.py` prompt records, `PromptSource` interface, projection math · `app.py` NiceGUI ·
+`bag.py` rosbags reading/decoding · `clip.py` extraction (bags + videos) + layout · `store.py` labels/COCO ·
+`sam2_tracker.py` SAM 2 session · `prompts.py` prompt records, `PromptSource` interface, projection math · `app.py`
+NiceGUI · `landing.py` start page · `pickers.py` path inputs (completion + folder browser) · `overlay.py` masks
+burnt into `overlay.mp4` ·
 `costmap_tab.py` Costmap tab · `landmarks.py` survey bags · `costmap.py` costmap build / save · `tf.py` TF graph
 (URDF, /tf, mocap) · `depth.py` depth decoding + alignment · `gt.py` landmark projection and seeding ·
 `imu_calib.py` base-frame offset from the IMU.
@@ -129,8 +147,8 @@ multiple of 90° (it does on the 11/12 bags: about +86° about z) and corrects f
 wrong camera mount in the URDF or a mocap pivot that isn't at the marker link is invisible to it, so check the
 projection preview before keeping a correction.
 
-**Seeding** adds one object per landmark (class `rock` / `crater` / `flag` / `unknown`, tag = landmark name,
-frame range = the frames it is in view within *max range*) to the open clip and saves:
+**Seeding** adds one object per landmark (class `rock` / `crater` / `flag` / `unknown`, tag = landmark name) to the
+open clip and saves:
 - *Backprojection → SAM 2 prompts*: a positive point at the projected landmark (and/or a box around its radius
   sphere / crater disc) on the nearest well-framed frame(s) (*keyframes / object*); with the occlusion check, frames
   where the aligned depth is well in front of the landmark are skipped. Then *Propagate* in the Label tab.
@@ -141,3 +159,26 @@ frame range = the frames it is in view within *max range*) to the open clip and 
 - *Depth → SAM 2 prompts*: the same masks give a box + most-interior point on the best keyframes, and SAM 2 does the rest.
 
 Landmarks that already have an object (same class + tag) are skipped, or replaced if *existing objects = replace*.
+
+## Rig calibration (`python -m rigcalib`)
+
+Time and geometry of every stream against the mocap rigid body, once per recording session:
+
+```
+python -m rigcalib <session dir> --alias realsense_front_link=realsense_link --marker-link mocap_1_link
+```
+
+writes `<session dir>/rig_calib.json` (next to the rover bag). Mocap header stamps are the reference clock
+(`t_mocap = header.stamp + offset`); geometry is in the true rover body frame (+x forward, +y left, +z up).
+
+- **Δ (base correction)**: IMU gravity → roll / pitch, straight-line driving direction from mocap → yaw.
+- **IMU clock**: |ω| cross-correlation vs the differentiated mocap pose, refined on the ω vectors.
+- **Odometry clock**: forward speed along the true +x and yaw rate vs mocap (also reports odometry scale factors).
+- **Camera clock + mount**: depth-scaled visual odometry (LK tracks + depth + PnP) gives the optical frame's ω and v;
+  |ω| sets the clock, ω_b = R_bc ω_c gives the mount rotation, R_bc v_c = v_b + ω_b × p_bc the lever arm (x, y).
+  Depth shares the RealSense clock (colour/depth stamps pair within ~0.1 ms) and gets the same offset.
+
+The labeler (Costmap tab) and `python -m splatting prepare` load it automatically when their rover bag sits next to
+it: Δ, the measured camera mount (instead of the "camera rolled 180°?" guess), camera pose lookups at
+`stamp + camera offset`, aliases and the marker link. Values set explicitly in the UI / CLI still win.
+`labeler/imu_calib.py` remains the Δ estimator; `rigcalib/` (`sync.py`, `streams.py`, `estimate.py`) does the rest.

@@ -16,6 +16,15 @@ dependencies = [
     "transformers>=5.22",
 ]
 
+[project.optional-dependencies]
+splat = [
+    "gsplat>=1.5.3",
+    "ninja>=1.13.2",
+    "plyfile>=1.1.5",
+    "scipy>=1.18.1",
+    "viser>=1.1.1",
+]
+
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"

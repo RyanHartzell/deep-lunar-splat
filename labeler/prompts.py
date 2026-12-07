@@ -41,7 +41,6 @@ class SeedObject:
     tag: str = ""
     meta: dict = field(default_factory=dict)
     kind: str = "thing"                         # "thing" (an instance) or "stuff" (a region of the class)
-    frame_range: list[int] | None = None        # [first, last] clip frames it is in view (None = whole clip)
     masks: dict = field(default_factory=dict)   # {clip frame: COCO RLE} masks the source already made (no SAM 2)
 
 

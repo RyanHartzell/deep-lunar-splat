@@ -1,19 +1,21 @@
-"""NiceGUI front end: pick a bag + image topic, extract a clip, click / box objects, SAM 2 propagates.
+"""NiceGUI front end: a start page (continue a session, or open a MastCam bag / a video / MastCam + rover bag +
+landmark survey), then extract a clip, click / box objects, and SAM 2 propagates.
 
 Mouse on the frame:  click = positive point, shift+click (or "- point" mode) = negative point,
                      drag = box.  Prompts go to the active object.
 Only the selected object's prompts are drawn; every object's mask is.
 Keys:  a/d or arrows  prev/next frame (shift = 10)     n  new thing   t  new stuff (current class)
        u  undo last prompt (active object, this frame)  p  propagate   s  save        m  toggle masks
-       [ / ]  active object's range starts / ends here   x  clear its range           i  include / skip it
-Timeline: click = go to that frame + object, shift+click = move that object's nearest range end there.
-Propagate tracks only the included (checked) objects, each only inside its frame range; other masks are kept.
+       i  include / skip the active object in propagation         w  cycle the window direction (→ ← ↔)
+Timeline: click = go to that frame + object.  The shaded band is the window the next Propagate covers.
+Propagate tracks the included (checked) objects over the window (N frames from this one, forward / backward /
+both): each from its prompts inside the window and, with "seed from masks here", from its mask on this frame.
+Masks outside the window, and of objects not tracked, are kept.
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -23,11 +25,12 @@ import numpy as np
 from nicegui import app, run, ui
 
 from . import bag as bagio
-from . import costmap_tab, render
-from .clip import Clip, extract_clip, list_clips, write_mp4
+from . import costmap_tab, landing, render
+from .clip import (Clip, extract_clip, extract_video_clip, list_clips, read_session, read_video_frame, video_info,
+                   write_mp4, write_session)
 from .prompts import Prompt
 from .sam2_tracker import MODELS, Sam2Tracker
-from .store import STUFF, THING, UNKNOWN, LabelStore
+from .store import STUFF, THING, UNKNOWN, LabelStore, decode
 
 RAM_PER_FRAME_MB = 12  # SAM 2 session keeps each frame as 3x1024x1024 fp32 on CPU
 
@@ -44,11 +47,18 @@ class Config:
     survey: Path | None = None                 # survey loaded when the Costmap tab opens
     urdf: Path | None = None                   # robot URDF for TF (Costmap tab)
     autosave_sec: float = 15.0                 # checkpoint labels this often when they changed (0 = off)
+    video_max_width: int = 1920                # video frames wider than this are downscaled on extraction
+    prop_frames: int = 30                      # default propagation window (frames from the current one, 0 = all)
 
 
 @dataclass
 class State:
     cfg: Config
+    view: str = "landing"                  # "landing" (start page) or "main"
+    source: str | None = None              # "bag" / "video": what the Source card extracts clips from
+    session_ctx: dict = field(default_factory=dict)   # landing-page setup, written to each new clip's session.json
+    video: Path | None = None
+    video_meta: dict | None = None
     bag: Path | None = None
     image_topics: list = field(default_factory=list)
     info_topics: list = field(default_factory=list)
@@ -69,6 +79,9 @@ class State:
     progress: float = 0.0
     cancel: bool = False
     excluded: set = field(default_factory=set)          # objects left out of propagation (unchecked)
+    prop_dir: str = "fwd"                               # propagation window: "fwd" / "bwd" / "both" from the frame
+    prop_frames: int = 30                               # ... this many frames (0 = to the clip's end / start)
+    prop_anchor: bool = True                            # seed from the included objects' masks on this frame
     cmap: object = None                                 # Costmap tab state (costmap_tab.CState)
     tab: str = "Label"
     _cache: OrderedDict = field(default_factory=OrderedDict)
@@ -88,11 +101,12 @@ S: State | None = None
 def build(cfg: Config):
     """Create the app state and return the root page function for `ui.run(root)`."""
     global S
-    S = State(cfg, new_class=cfg.categories[0],
+    S = State(cfg, new_class=cfg.categories[0], prop_frames=cfg.prop_frames,
               classes=list(cfg.categories) + ([UNKNOWN] if UNKNOWN not in cfg.categories else []))
 
     def index():
         S.tab = "Label"
+        S.view = "landing"
         ui.add_css(".mono{font-family:ui-monospace,monospace;font-size:12px}"
                    ".nicegui-interactive-image img{-webkit-user-drag:none;user-select:none}")
         mouse = {"down": None}
@@ -101,8 +115,12 @@ def build(cfg: Config):
         def notify_err(e: Exception):
             ui.notify(f"{type(e).__name__}: {e}", type="negative", multi_line=True, timeout=8000)
 
-        async def job(label: str, fn, *args):
-            """Run fn in a worker thread with the progress bar; one job at a time."""
+        async def job(label: str, fn, *args, wait: bool = False):
+            """Run fn in a worker thread with the progress bar; one job at a time. A second job is refused (a
+            double click), or with `wait` (steps the app chains itself) queued until the running one ends."""
+            if S.busy and wait:
+                while S.busy:
+                    await asyncio.sleep(0.1)
             if S.busy:
                 ui.notify(f"busy: {S.busy}", type="warning")
                 return None
@@ -138,8 +156,9 @@ def build(cfg: Config):
                                  active_prompts, S.active, S.show_masks)
             img.set_source(render.to_data_url(rgb))
             f = S.clip.frames[S.frame]
-            frame_info.set_text(f"frame {S.frame}/{len(S.clip) - 1}   bag idx {f['bag_idx']}   "
-                                f"stamp {f['stamp_ns'] / 1e9:.3f}s   {f['frame_id']}   "
+            src = (f"video frame {f['video_idx']}   t {f['stamp_ns'] / 1e9:.3f}s" if S.clip.is_video else
+                   f"bag idx {f['bag_idx']}   stamp {f['stamp_ns'] / 1e9:.3f}s   {f['frame_id']}")
+            frame_info.set_text(f"frame {S.frame}/{len(S.clip) - 1}   {src}   "
                                 f"objects here {len(st.masks.get(S.frame, {}))}")
             prompted.refresh()
             update_timeline()
@@ -154,14 +173,13 @@ def build(cfg: Config):
                 return
             st = S.store
             rows = sorted(st.objects)
-            ranges = {oid: st.effective_range(oid) for oid in rows}
             prompted_by = {oid: st.prompted_frames(oid) for oid in rows}
-            key = (id(st), st.version, tuple(rows), tuple(sorted(ranges.items())), tuple(sorted(S.excluded)),
+            key = (id(st), st.version, tuple(rows), tuple(sorted(S.excluded)),
                    S.active, tuple((o, tuple(v)) for o, v in sorted(prompted_by.items())),
                    tuple(st.objects[o].category for o in rows))
             if force or key != tl["key"]:
                 rgb, geom = render.timeline(len(S.clip), rows, st.areas(), {oid: st.color(oid) for oid in rows},
-                                            labels_by_id(), ranges, prompted_by, S.excluded, S.active)
+                                            labels_by_id(), prompted_by, S.excluded, S.active)
                 timeline_img.set_source(render.to_png_data_url(rgb))
                 tl["key"], tl["geom"] = key, geom
                 inc = [o for o in rows if o not in S.excluded]
@@ -169,8 +187,14 @@ def build(cfg: Config):
             timeline_img.set_visibility(True)
             g = tl["geom"]
             x = g.x_of(S.frame + 0.5)
-            timeline_img.content = (f'<line x1="{x}" x2="{x}" y1="0" y2="{g.height}" stroke="#ffffff" '
-                                    f'stroke-width="{max(1, g.cw // 3)}" stroke-opacity="0.85"/>')
+            lo, hi = prop_window()
+            x0, x1 = g.x_of(lo), g.x_of(hi + 1)
+            timeline_img.content = (
+                f'<rect x="{x0}" y="0" width="{max(x1 - x0, 1)}" height="{g.height}" fill="#ffd54f" '
+                f'fill-opacity="0.10" stroke="#ffd54f" stroke-opacity="0.8" stroke-width="2" stroke-dasharray="6 4"/>'
+                f'<line x1="{x}" x2="{x}" y1="0" y2="{g.height}" stroke="#ffffff" '
+                f'stroke-width="{max(1, g.cw // 3)}" stroke-opacity="0.85"/>')
+            window_label.set_text(f"window: frames {lo}–{hi} ({hi - lo + 1})")
 
         def on_timeline_mouse(e):
             g = tl["geom"]
@@ -179,10 +203,6 @@ def build(cfg: Config):
             f, oid = g.hit(e.image_x, e.image_y)
             if f is None:
                 return
-            if oid is not None and e.shift:
-                lo, hi = S.store.frame_range(oid)
-                S.store.set_frame_range(oid, **({"lo": f} if abs(f - lo) <= abs(f - hi) else {"hi": f}))
-                objects_panel.refresh()
             if oid is not None and oid != S.active:
                 S.active = oid
                 objects_panel.refresh()
@@ -197,33 +217,48 @@ def build(cfg: Config):
             else:
                 redraw()
 
-        # ---------------- bag / clip ----------------
-        def bag_options():
-            return {str(p): str(p.relative_to(cfg.bag_root)) if p.is_relative_to(cfg.bag_root) else str(p)
-                    for p in bagio.find_bags(cfg.bag_root)}
+        # ---------------- source (bag / video) + clip ----------------
+        def show_source():
+            """Show the Source card controls for the current source."""
+            kind = S.source
+            path = S.video if kind == "video" else S.bag
+            src_label.set_text(str(path) if path else "no source: pick one on the start page (home)")
+            src_icon.name = {"bag": "inventory_2", "video": "movie"}.get(kind, "help_outline")
+            src_icon.update()
+            mode = S.session_ctx.get("mode")
+            src_mode.set_text({"triplet": "MastCam + Rosey bag + costmap", "mastcam": "MastCam bag",
+                               "video": "video (no rover data)"}.get(mode, ""))
+            bag_group.set_visibility(kind == "bag")
+            bag_ctrls.set_visibility(kind == "bag" and bool(S.image_topics))
+            bag_load_btn.set_visibility(kind == "bag" and not S.image_topics)
+            video_group.set_visibility(kind == "video")
 
-        async def open_bag():
-            path = Path(bag_path.value or bag_select.value or "").expanduser()
+        async def open_bag(path: Path) -> bool:
+            path = Path(path).expanduser()
             if not path.exists():
                 ui.notify(f"not found: {path}", type="warning")
-                return
+                return False
             res = await job("reading bag", bagio.list_topics, path)
             if res is None:
-                return
-            S.bag, (S.image_topics, S.info_topics) = path, res
+                return False
+            S.source, S.bag, S.video, S.video_meta = "bag", path, None, None
+            S.image_topics, S.info_topics = res
+            S.topic, S.topic_times = None, None
             topic_select.set_options({t.topic: f"{t.topic}  [{t.msgtype.split('/')[-1]}, {t.count}]"
                                       for t in S.image_topics})
             info_select.set_options({"": "(none)"} | {t.topic: t.topic for t in S.info_topics})
             info_select.value = S.info_topics[0].topic if S.info_topics else ""
+            show_source()
             if not S.image_topics:
                 ui.notify("no sensor_msgs Image / CompressedImage topics in this bag", type="warning")
             else:
                 topic_select.value = S.image_topics[0].topic
+            return True
 
         async def on_topic(e):
             if not e.value or not S.bag:
                 return
-            times = await job("indexing topic", bagio.index_topic, S.bag, e.value)
+            times = await job("indexing topic", bagio.index_topic, S.bag, e.value, wait=True)
             if times is None:
                 return
             S.topic, S.topic_times = e.value, times
@@ -245,19 +280,105 @@ def build(cfg: Config):
                               f"~{n * RAM_PER_FRAME_MB / 1024:.1f} GB RAM in SAM 2")
             clip_est.classes(replace="text-sm " + ("text-negative" if n > 600 else "text-grey-8"))
 
-        async def do_extract():
-            if S.topic is None:
-                ui.notify("open a bag and pick an image topic first", type="warning")
-                return
-            a, b, s = int(rng.value["min"]), int(rng.value["max"]), max(int(stride.value or 1), 1)
-            clip = await job("extracting frames + mp4", extract_clip, cfg.labels_root, S.bag, S.topic, a, b, s,
-                             info_select.value or None, set_progress, bool(rotate_sw.value))
-            if clip:
-                open_clip(clip)
+        async def open_video(path: Path) -> bool:
+            path = Path(path).expanduser()
+            info = await job("reading video", video_info, path)
+            if info is None:
+                return False
+            S.source, S.video, S.video_meta, S.bag = "video", path.resolve(), info, None
+            S.image_topics, S.info_topics, S.topic, S.topic_times = [], [], None, None
+            n = info["frames"]
+            vrng._props["max"] = max(n - 1, 1)
+            vrng.value = {"min": 0, "max": min(n - 1, 299)}
+            vrng.update()
+            show_source()
+            update_video_estimate()
+            return True
 
-        def open_clip(clip: Clip):
+        def video_window() -> tuple[int, int, int]:
+            return int(vrng.value["min"]), int(vrng.value["max"]), max(int(vstride.value or 1), 1)
+
+        def update_video_estimate():
+            if not S.video_meta or not vrng.value:
+                return
+            a, b, s = video_window()
+            m = S.video_meta
+            n = len(range(a, b + 1, s))
+            mw = int(vmaxw.value or 0)
+            w, h = m["width"], m["height"]
+            if mw and w > mw:
+                w, h = mw, round(h * mw / w)
+            vclip_est.set_text(f"{m['frames']} frames @ {m['fps']:.2f} fps ({m['duration_s']:.0f}s, "
+                               f"{m['width']}×{m['height']}) | clip: {n} frames, {(b - a) / m['fps']:.1f}s, "
+                               f"{w}×{h}, ~{n * RAM_PER_FRAME_MB / 1024:.1f} GB RAM in SAM 2")
+            vclip_est.classes(replace="text-sm " + ("text-negative" if n > 600 else "text-grey-8"))
+            request_video_preview()
+
+        vprev = {"want": None, "busy": False}
+
+        def request_video_preview():
+            if S.video is None:
+                return
+            vprev["want"] = (S.video, *video_window()[:2], bool(vrotate.value))
+            if not vprev["busy"]:
+                asyncio.create_task(_video_preview_loop())
+
+        async def _video_preview_loop():
+            vprev["busy"] = True
+            try:
+                while vprev["want"] is not None:
+                    path, a, b, rot = vprev["want"]
+                    vprev["want"] = None
+
+                    def grab():
+                        out = []
+                        for i in (a, b):
+                            im = read_video_frame(path, i, 320)
+                            out.append(np.ascontiguousarray(im[::-1, ::-1]) if rot else im)
+                        return out
+                    try:
+                        ims = await run.io_bound(grab)
+                    except Exception:
+                        continue
+                    for el, im in zip((vthumb_a, vthumb_b), ims):
+                        el.set_source(render.to_data_url(im, 80))
+            finally:
+                vprev["busy"] = False
+
+        async def do_extract():
+            if S.source == "video":
+                if not S.video_meta:
+                    ui.notify("open a video first", type="warning")
+                    return
+                a, b, s = video_window()
+                clip = await job("extracting video frames + mp4", extract_video_clip, cfg.labels_root, S.video,
+                                 a, b, s, set_progress, bool(vrotate.value), int(vmaxw.value or 0) or None)
+            else:
+                if S.topic is None:
+                    ui.notify("open a bag and pick an image topic first", type="warning")
+                    return
+                a, b, s = int(rng.value["min"]), int(rng.value["max"]), max(int(stride.value or 1), 1)
+                clip = await job("extracting frames + mp4", extract_clip, cfg.labels_root, S.bag, S.topic, a, b, s,
+                                 info_select.value or None, set_progress, bool(rotate_sw.value))
+            if clip:
+                if S.session_ctx:
+                    write_session(clip.root, S.session_ctx)
+                await open_clip(clip)
+
+        def save_current():
             if S.store and S.store.needs_full_save:
                 S.store.save(S.tracker.model_id if S.tracker else "")
+
+        def close_clip():
+            save_current()
+            S.clip, S.store, S._cache, S.active, S.excluded = None, None, OrderedDict(), None, set()
+            clip_select.set_value(None)
+            set_costmap_enabled(True)
+            objects_panel.refresh()
+            redraw()
+
+        async def open_clip(clip: Clip):
+            save_current()
             S.clip, S._cache = clip, OrderedDict()
             S.store = LabelStore(clip, cfg.categories)
             if S.store.recovered_from_backup:
@@ -280,15 +401,38 @@ def build(cfg: Config):
             clip_select.set_options(clip_options(), value=str(clip.root))
             objects_panel.refresh()
             redraw()
-            ui.notify(f"opened {clip.root.relative_to(cfg.labels_root)}: {len(clip)} frames, "
-                      f"{len(S.store.objects)} objects")
+            set_costmap_enabled(not clip.is_video)
+            # the session's source + setup: the Source card offers more clips from the same bag / video
+            ctx = read_session(clip.root) or {"mode": "video" if clip.is_video else "mastcam"}
+            S.session_ctx = ctx
+            if clip.is_video:
+                if S.video != clip.source_path:
+                    S.source, S.video, S.video_meta, S.bag = "video", clip.source_path, None, None
+                    if clip.source_path.is_file():
+                        try:
+                            S.video_meta = video_info(clip.source_path)
+                            vrng._props["max"] = max(S.video_meta["frames"] - 1, 1)
+                            vrng.value = {"min": clip.meta["first"], "max": clip.meta["last"]}
+                            vrng.update()
+                        except ValueError:
+                            S.video_meta = None
+            elif S.bag != clip.source_path:
+                S.source, S.bag, S.video, S.video_meta = "bag", clip.source_path, None, None
+                S.image_topics, S.info_topics, S.topic, S.topic_times = [], [], None, None
+            show_source()
+            if ctx.get("mode") == "triplet":
+                await cmap.preset(survey=ctx.get("survey"), rover_bag=ctx.get("rover_bag"), urdf=ctx.get("urdf"))
+            else:
+                cmap.unpin()
+            ui.notify(f"opened {clip.root.relative_to(cfg.labels_root) if clip.root.is_relative_to(cfg.labels_root) else clip.root}: "
+                      f"{len(clip)} frames, {len(S.store.objects)} objects")
 
         def clip_options():
             return {str(p): str(p.relative_to(cfg.labels_root)) for p in list_clips(cfg.labels_root)}
 
-        def on_clip_select(e):
+        async def on_clip_select(e):
             if e.value and (not S.clip or str(S.clip.root) != e.value):
-                open_clip(Clip.open(Path(e.value)))
+                await open_clip(Clip.open(Path(e.value)))
 
         async def do_write_mp4():
             if not S.clip:
@@ -297,6 +441,98 @@ def build(cfg: Config):
             p = await job("writing mp4", write_mp4, S.clip)
             if p:
                 ui.notify(f"wrote {p.relative_to(cfg.labels_root)}", type="positive")
+
+        def set_costmap_enabled(on: bool):
+            if on:
+                costmap_tab_el.props(remove="disable")
+            else:
+                costmap_tab_el.props("disable")
+                if S.tab == "Costmap":
+                    tabs.set_value("Label")
+
+        def range_numbers(r):
+            """first / last number inputs kept in sync with range slider `r` (long topics / videos: the slider alone
+            is too coarse). Returns the slider -> inputs sync function."""
+            with ui.row().classes("items-center gap-2 no-wrap"):
+                a = ui.number("first", min=0, step=1, format="%d").props("dense").classes("w-28")
+                b = ui.number("last", min=0, step=1, format="%d").props("dense").classes("w-28")
+
+            def to_range(edited):
+                if a.value is None or b.value is None:
+                    return
+                top = int(r._props.get("max", 1))
+                lo_, hi_ = max(0, min(top, int(a.value))), max(0, min(top, int(b.value)))
+                if lo_ > hi_:  # the edited end pushes the other one along, keeping the clip length
+                    span = r.value["max"] - r.value["min"] if r.value else 0
+                    if edited is a:
+                        hi_ = min(top, lo_ + span)
+                    else:
+                        lo_ = max(0, hi_ - span)
+                if r.value != {"min": lo_, "max": hi_}:
+                    r.value = {"min": lo_, "max": hi_}
+                else:
+                    from_range()
+
+            def from_range():
+                v = r.value or {"min": 0, "max": 0}
+                if a.value != v["min"]:
+                    a.value = v["min"]
+                if b.value != v["max"]:
+                    b.value = v["max"]
+
+            a.on("blur", lambda: to_range(a)).on("keydown.enter", lambda: to_range(a))
+            b.on("blur", lambda: to_range(b)).on("keydown.enter", lambda: to_range(b))
+            return from_range
+
+        # ---------------- landing ----------------
+        def show_view(view: str):
+            S.view = view
+            landing_view.set_visibility(view == "landing")
+            main_view.set_visibility(view == "main")
+            tabs.set_visibility(view == "main")
+            home_btn.set_visibility(view == "main")
+            if view == "landing":
+                asyncio.create_task(refresh_sessions())
+            else:
+                redraw()
+
+        def current_name() -> str | None:
+            if not S.clip:
+                return None
+            r = S.clip.root
+            return str(r.relative_to(cfg.labels_root)) if r.is_relative_to(cfg.labels_root) else r.name
+
+        async def start(sel: dict):
+            mode = sel["mode"]
+            if mode == "back":
+                show_view("main")
+                return
+            tabs.set_value("Label")
+            if mode == "session":
+                try:
+                    clip = Clip.open(sel["clip"])
+                except (OSError, ValueError) as e:
+                    notify_err(e)
+                    return
+                show_view("main")
+                await open_clip(clip)
+                return
+            close_clip()
+            if mode == "video":
+                S.session_ctx = {"mode": "video"}
+                show_view("main")
+                await open_video(sel["video"])
+            else:
+                S.session_ctx = {"mode": mode}
+                if mode == "triplet":
+                    S.session_ctx |= {k: str(sel[k]) if sel.get(k) else None for k in ("rover_bag", "survey", "urdf")}
+                show_view("main")
+                if await open_bag(sel["bag"]):
+                    if mode == "triplet":
+                        await cmap.preset(survey=sel["survey"], rover_bag=sel["rover_bag"], urdf=sel.get("urdf"))
+                    else:
+                        cmap.unpin()
+            show_source()
 
         # ---------------- model ----------------
         def _ensure_tracker(model_key: str):
@@ -396,23 +632,6 @@ def build(cfg: Config):
             objects_panel.refresh()
             redraw()
 
-        def set_range_end(oid: int | None, end: str, frame: int | None = None):
-            """end = 'lo' / 'hi' (to `frame`, default the current one) or 'clear' (whole clip)."""
-            if not S.store or oid not in S.store.objects:
-                return
-            if end == "clear":
-                S.store.objects[oid].frame_range = None
-                S.store.dirty = True
-            else:
-                S.store.set_frame_range(oid, **{end: S.frame if frame is None else frame})
-            lo, hi = S.store.frame_range(oid)
-            elo, ehi = S.store.effective_range(oid)
-            if (elo, ehi) != (lo, hi):
-                ui.notify(f"#{oid}: prompts at frames outside {lo}-{hi}; it is tracked over {elo}-{ehi}. "
-                          f"Clear those prompts to shrink it.", type="warning", multi_line=True)
-            objects_panel.refresh()
-            redraw()
-
         def set_included(oids, include: bool):
             for oid in oids:
                 (S.excluded.discard if include else S.excluded.add)(oid)
@@ -461,11 +680,6 @@ def build(cfg: Config):
             else:
                 neg = e.shift or S.click_mode == "- point"
                 S.store.add_prompt(Prompt(S.frame, S.active, "point", [x0, y0], positive=not neg))
-            lo, hi = S.store.frame_range(S.active)
-            if not lo <= S.frame <= hi:  # visible here after all: grow the range to this frame
-                S.store.set_frame_range(S.active, **({"lo": S.frame} if S.frame < lo else {"hi": S.frame}))
-                ui.notify(f"#{S.active} range extended to {S.store.frame_range(S.active)}", type="info")
-                objects_panel.refresh()
             await preview_after_edit()
 
         async def undo():
@@ -483,38 +697,57 @@ def build(cfg: Config):
                 objects_panel.refresh()
                 redraw()
 
-        # ---------------- propagation / sources / save ----------------
-        def _propagate(prompts, ranges):
-            """Track the prompted objects in `ranges` ({obj_id: (lo, hi)}), each only over its range.
-            Their masks are replaced inside the range and dropped outside it; other objects are untouched."""
-            plan = S.tracker.plan(prompts, len(S.clip), ranges)
-            for oid in plan:
-                S.store.clear_outside_range(oid)
+        # ---------------- propagation / save ----------------
+        def prop_window() -> tuple[int, int]:
+            """[lo, hi] frames the next Propagate covers: N frames forward / backward / both ways from this one."""
+            n = len(S.clip) if S.clip else 1
+            f, k = S.frame, max(int(S.prop_frames or 0), 0)
+            lo = f if S.prop_dir == "fwd" else (0 if k == 0 else max(0, f - k))
+            hi = f if S.prop_dir == "bwd" else (n - 1 if k == 0 else min(n - 1, f + k))
+            return lo, hi
+
+        def set_prop(**kw):
+            for k, v in kw.items():
+                setattr(S, k, v)
+            update_timeline()
+
+        def _propagate(store: LabelStore, prompts, window, anchors):
+            """Track the objects with prompts / anchors over `window`; their masks there are replaced frame by
+            frame, everything else is untouched."""
+            plan = S.tracker.plan(prompts, window, anchors)
             total, done, frames = max(sum(hi - lo + 1 for lo, _, hi in plan.values()), 1), 0, set()
-            for f, masks in S.tracker.propagate(prompts, ranges, cancel=lambda: S.cancel):
-                S.store.set_masks(f, masks, replace=False)
+            for f, masks in S.tracker.propagate(prompts, window, anchors, cancel=lambda: S.cancel):
+                store.set_masks(f, masks, replace=False)
                 done += len(masks)
                 frames.add(f)
                 S.progress = done / total
-            S.store.save(S.tracker.model_id)
+            store.save(S.tracker.model_id)
             return len(plan), len(frames)
 
         async def propagate():
-            if not S.store or not S.store.prompts:
-                ui.notify("add prompts first", type="warning")
+            if not S.store or not S.store.objects:
+                ui.notify("add objects + prompts first", type="warning")
                 return
-            oids = [oid for oid in sorted(S.store.objects) if oid not in S.excluded and S.store.prompted_frames(oid)]
-            if not oids:
-                ui.notify("no included object has prompts (check objects in the list / timeline)", type="warning")
+            store, frame = S.store, S.frame
+            lo, hi = prop_window()
+            oids = [oid for oid in sorted(store.objects) if oid not in S.excluded]
+            prompts = [p for p in store.prompts if p.obj_id in oids and lo <= p.frame <= hi]
+            anchors = {}
+            if S.prop_anchor:
+                here = store.masks.get(frame, {})
+                prompted_here = {p.obj_id for p in prompts if p.frame == frame}
+                anchors = {oid: (frame, decode(here[oid])) for oid in oids if oid in here and oid not in prompted_here}
+            tracked = {p.obj_id for p in prompts} | set(anchors)
+            if not tracked:
+                ui.notify(f"nothing to track in frames {lo}–{hi}: no included object has prompts there"
+                          + (" or a mask on this frame" if S.prop_anchor else ""), type="warning")
                 return
             if not await ensure_tracker():
                 return
-            prompts = [p for p in S.store.prompts if p.obj_id in oids]
-            ranges = {oid: S.store.effective_range(oid) for oid in oids}
-            res = await job("propagating", _propagate, prompts, ranges)
+            res = await job("propagating", _propagate, store, prompts, (lo, hi), anchors)
             if res is not None:
-                skipped = len(S.store.objects) - len(oids)
-                ui.notify(f"propagated {res[0]} objects over {res[1]} frames"
+                skipped = len(store.objects) - res[0]
+                ui.notify(f"propagated {res[0]} objects over frames {lo}–{hi} ({res[1]} frames)"
                           f"{f', {skipped} left as they were' if skipped else ''} "
                           f"({'cancelled, ' if S.cancel else ''}saved)",
                           type="positive" if not S.cancel else "warning")
@@ -539,7 +772,7 @@ def build(cfg: Config):
 
         # ---------------- keyboard ----------------
         async def on_key(e):
-            if not e.action.keydown or not S.clip or S.tab != "Label":
+            if not e.action.keydown or not S.clip or S.tab != "Label" or S.view != "main":
                 return
             k = e.key.name if hasattr(e.key, "name") else str(e.key)
             step = 10 if e.modifiers.shift else 1
@@ -560,22 +793,21 @@ def build(cfg: Config):
             elif k == "m":
                 S.show_masks = not S.show_masks
                 redraw()
-            elif k == "[":
-                set_range_end(S.active, "lo")
-            elif k == "]":
-                set_range_end(S.active, "hi")
-            elif k == "x":
-                set_range_end(S.active, "clear")
+            elif k == "w":
+                nxt = {"fwd": "bwd", "bwd": "both", "both": "fwd"}[S.prop_dir]
+                dir_toggle.set_value(nxt)
             elif k == "i" and S.active in S.store.objects:
                 set_included([S.active], S.active in S.excluded)
 
         # ---------------- layout ----------------
         ui.keyboard(on_key=on_key)
         with ui.header().classes("items-center py-0 bg-grey-9"):
-            ui.label("Rosbag SAM 2 labeler").classes("text-lg")
+            home_btn = ui.button(icon="home", on_click=lambda: show_view("landing")) \
+                .props("flat dense round color=white").tooltip("start page: sessions + sources")
+            ui.label("SAM 2 labeler").classes("text-lg cursor-pointer").on("click", lambda: show_view("landing"))
             with ui.tabs().props("dense inline-label") as tabs:
                 ui.tab("Label", icon="brush")
-                ui.tab("Costmap", icon="map")
+                costmap_tab_el = ui.tab("Costmap", icon="map")
             ui.space()
             ui.label().bind_text_from(S, "busy").classes("text-amber-4")
             save_status = ui.label("").classes("text-xs text-grey-5 q-mx-sm")
@@ -603,38 +835,70 @@ def build(cfg: Config):
         async def on_tab(e):
             S.tab = e.value
             if e.value == "Costmap":
-                await show_costmap()
+                await cmap.on_show()
             else:
                 redraw()
 
-        with ui.tab_panels(tabs, value="Label", on_change=on_tab, animated=False).classes("w-full"):
+        landing_view = ui.column().classes("w-full")
+        with landing_view:
+            refresh_sessions = landing.build(cfg, start, current_name)
+        main_view = ui.column().classes("w-full gap-0")
+        with main_view, ui.tab_panels(tabs, value="Label", on_change=on_tab, animated=False).classes("w-full"):
             with ui.tab_panel("Label").classes("p-0"):
                 with ui.row().classes("w-full no-wrap items-start gap-3 p-2"):
                     # ---- left: source + clip + model ----
                     with ui.column().classes("w-80 shrink-0 gap-1"):
                         with ui.card().classes("w-full p-2 gap-1"):
-                            ui.label("Bag").classes("text-weight-bold")
-                            bag_select = ui.select(bag_options(), label=f"bags under {cfg.bag_root}").classes("w-full")
-                            bag_path = ui.input("…or path to bag dir / .mcap / .db3").classes("w-full").mark("bag_path")
-                            with ui.row().classes("gap-1"):
-                                ui.button("Open bag", on_click=open_bag).props("dense")
-                                ui.button(icon="refresh", on_click=lambda: bag_select.set_options(bag_options())) \
-                                    .props("dense flat").tooltip("rescan bag root")
-                            topic_select = ui.select({}, label="image topic", on_change=on_topic).classes("w-full").mark("topic")
-                            info_select = ui.select({"": "(none)"}, value="", label="camera_info topic (saved with clip)") \
-                                .classes("w-full")
-                            ui.label("message range (topic indices)").classes("text-xs text-grey-7")
-                            rng = ui.range(min=0, max=1, value={"min": 0, "max": 1},
-                                           on_change=lambda: update_clip_estimate()).props("label")
-                            with ui.row().classes("items-center gap-2"):
-                                stride = ui.number("stride", value=1, min=1, step=1, on_change=lambda: update_clip_estimate()) \
-                                    .classes("w-24")
-                                rotate_sw = ui.switch("rotate 180°", value=cfg.rotate_180) \
-                                    .tooltip("camera mounted upside down: frames are rotated when extracted")
-                            clip_est = ui.label("").classes("text-sm text-grey-8")
-                            ui.button("Extract clip", on_click=do_extract).props("dense color=primary")
+                            with ui.row().classes("w-full items-center no-wrap gap-1"):
+                                src_icon = ui.icon("help_outline")
+                                ui.label("Source").classes("text-weight-bold")
+                                src_mode = ui.label("").classes("text-xs text-grey-7")
+                                ui.space()
+                                ui.button("change", on_click=lambda: show_view("landing")).props("dense flat size=sm")
+                            src_label = ui.label("").classes("mono break-all text-xs")
+                            with ui.column().classes("w-full gap-1") as bag_group:
+                                bag_load_btn = ui.button("Load topics (extract more clips)",
+                                                         on_click=lambda: open_bag(S.bag) if S.bag else None) \
+                                    .props("dense flat")
+                                with ui.column().classes("w-full gap-1") as bag_ctrls:
+                                    topic_select = ui.select({}, label="image topic", on_change=on_topic) \
+                                        .classes("w-full").mark("topic")
+                                    info_select = ui.select({"": "(none)"}, value="",
+                                                            label="camera_info topic (saved with clip)").classes("w-full")
+                                    ui.label("message range (topic indices)").classes("text-xs text-grey-7")
+                                    rng = ui.range(min=0, max=1, value={"min": 0, "max": 1},
+                                                   on_change=lambda: (update_clip_estimate(), rng_nums()))\
+                                        .props("label")
+                                    rng_nums = range_numbers(rng)
+                                    with ui.row().classes("items-center gap-2"):
+                                        stride = ui.number("stride", value=1, min=1, step=1,
+                                                           on_change=lambda: update_clip_estimate()).classes("w-24")
+                                        rotate_sw = ui.switch("rotate 180°", value=cfg.rotate_180) \
+                                            .tooltip("camera mounted upside down: frames are rotated when extracted")
+                                    clip_est = ui.label("").classes("text-sm text-grey-8")
+                                    ui.button("Extract clip", on_click=do_extract).props("dense color=primary")
+                            with ui.column().classes("w-full gap-1") as video_group:
+                                ui.label("frame range (video frames)").classes("text-xs text-grey-7")
+                                vrng = ui.range(min=0, max=1, value={"min": 0, "max": 1},
+                                                on_change=lambda: (update_video_estimate(), vrng_nums())) \
+                                    .props("label").mark("video_range")
+                                vrng_nums = range_numbers(vrng)
+                                with ui.row().classes("w-full no-wrap gap-1"):
+                                    vthumb_a = ui.image().classes("w-1/2").tooltip("first frame")
+                                    vthumb_b = ui.image().classes("w-1/2").tooltip("last frame")
+                                with ui.row().classes("items-center gap-2"):
+                                    vstride = ui.number("stride", value=1, min=1, step=1,
+                                                        on_change=lambda: update_video_estimate()).classes("w-20")
+                                    vmaxw = ui.number("max width px", value=cfg.video_max_width, min=0, step=64,
+                                                      on_change=lambda: update_video_estimate()).classes("w-28") \
+                                        .tooltip("wider frames are downscaled (0 = keep full size); SAM 2 runs at "
+                                                 "1024 px anyway")
+                                    vrotate = ui.switch("rotate 180°", value=False,
+                                                        on_change=lambda: request_video_preview())
+                                vclip_est = ui.label("").classes("text-sm text-grey-8")
+                                ui.button("Extract clip", on_click=do_extract).props("dense color=primary")
                         with ui.card().classes("w-full p-2 gap-1"):
-                            ui.label("Clips").classes("text-weight-bold")
+                            ui.label("Sessions (clips)").classes("text-weight-bold")
                             clip_select = ui.select(clip_options(), label=f"extracted under {cfg.labels_root}",
                                                     on_change=on_clip_select).classes("w-full")
                             ui.button("Write MP4", on_click=do_write_mp4).props("dense flat") \
@@ -671,7 +935,7 @@ def build(cfg: Config):
                                 ui.label("Object timeline").classes("text-weight-bold")
                                 timeline_hint = ui.label("").classes("text-xs text-grey-7")
                                 ui.space()
-                                ui.label("propagate:").classes("text-xs text-grey-7")
+                                ui.label("objects:").classes("text-xs text-grey-7")
                                 ui.button("all", on_click=lambda: include_only(S.store.objects if S.store else [])) \
                                     .props("dense flat size=sm").tooltip("include every object")
                                 ui.button("none", on_click=lambda: include_only([])).props("dense flat size=sm")
@@ -681,11 +945,28 @@ def build(cfg: Config):
                                     [o for o in S.store.objects if o in S.store.masks.get(S.frame, {})
                                      or S.frame in S.store.prompted_frames(o)] if S.store else [])) \
                                     .props("dense flat size=sm").tooltip("objects with a mask or prompt on this frame")
+                            with ui.row().classes("items-center gap-2 w-full"):
+                                ui.label("Propagate window:").classes("text-xs text-grey-7")
+                                dir_toggle = ui.toggle({"fwd": "→ forward", "bwd": "← backward", "both": "↔ both"},
+                                                       value=S.prop_dir,
+                                                       on_change=lambda e: set_prop(prop_dir=e.value)) \
+                                    .props("dense no-caps size=sm").tooltip("direction from the current frame (w)")
+                                ui.number("frames", value=S.prop_frames, min=0, step=10, format="%d",
+                                          on_change=lambda e: set_prop(prop_frames=int(e.value or 0))) \
+                                    .props("dense").classes("w-24") \
+                                    .tooltip("how far from the current frame (each way for ↔); 0 = to the clip's end")
+                                ui.switch("seed from masks here", value=S.prop_anchor,
+                                          on_change=lambda e: set_prop(prop_anchor=bool(e.value))) \
+                                    .props("dense").tooltip(
+                                        "objects with a mask on this frame (and no prompts here) start from that mask, "
+                                        "so you can propagate a stretch, check it, and continue from its last frame")
+                                window_label = ui.label("").classes("text-xs text-amber-8")
                             with ui.element("div").classes("w-full").style("max-height:45vh;overflow-y:auto"):
                                 timeline_img = ui.interactive_image(on_mouse=on_timeline_mouse, events=["mousedown"]) \
                                     .classes("w-full").style("image-rendering:pixelated;cursor:pointer").mark("timeline")
                             ui.label("cell brightness = mask area (vs. that object's largest) · white ticks = prompts · "
-                                     "hatched = outside range · dim row = skipped by propagate · top strip = objects per frame") \
+                                     "dim row = skipped by propagate · top strip = objects per frame · "
+                                     "dashed band = propagate window") \
                                 .classes("text-xs text-grey-7")
 
                         @ui.refreshable
@@ -745,35 +1026,19 @@ def build(cfg: Config):
                                             .props("dense size=xs").tooltip("include in propagation (i)")
                                         ui.button(icon="delete", on_click=lambda oid=o.id: delete_object(oid)) \
                                             .props("dense flat size=sm")
-                                    lo, hi = S.store.frame_range(o.id)
-                                    elo, ehi = S.store.effective_range(o.id)
-                                    rtxt = f"frames {lo}–{hi}" if o.frame_range else f"frames all (0–{n - 1})"
-                                    if (elo, ehi) != (lo, hi):
-                                        rtxt += f" → {elo}–{ehi} (prompts)"
-                                    with ui.row().classes("items-center gap-0 no-wrap w-full"):
-                                        ui.label(rtxt) \
-                                            .classes("text-xs " + ("text-primary" if o.frame_range else "text-grey-7")) \
-                                            .tooltip("range this object is tracked over; masks outside it are dropped "
-                                                     "on propagate")
-                                        ui.space()
-                                        ui.button("[ here", on_click=lambda oid=o.id: set_range_end(oid, "lo")) \
-                                            .props("dense flat size=sm no-caps").tooltip("range starts at this frame ([)")
-                                        ui.button("here ]", on_click=lambda oid=o.id: set_range_end(oid, "hi")) \
-                                            .props("dense flat size=sm no-caps").tooltip("range ends at this frame (])")
-                                        ui.button(icon="close", on_click=lambda oid=o.id: set_range_end(oid, "clear")) \
-                                            .props("dense flat size=sm").tooltip("whole clip (x)")
                                     ui.input(placeholder="tag (open-set name / notes)", value=o.tag,
                                              on_change=lambda e, o=o: (setattr(o, "tag", e.value), setattr(S.store, "dirty", True))) \
                                         .props("dense").classes("w-full")
                         with ui.scroll_area().classes("w-full h-[70vh]"):
                             objects_panel()
             with ui.tab_panel("Costmap").classes("p-0"):
-                show_costmap = costmap_tab.build(S, cfg, costmap_tab.Hooks(job=job, goto=goto, after_seed=after_seed,
+                cmap = costmap_tab.build(S, cfg, costmap_tab.Hooks(job=job, goto=goto, after_seed=after_seed,
                                                                            notify_err=notify_err))
 
         ui.timer(1.0, lambda: update_timeline() if S.busy == "propagating" else None)
         refresh_classes()
-        redraw()
+        show_source()
+        show_view("main" if S.view == "main" else "landing")
 
     @app.on_shutdown
     def _save_on_exit():

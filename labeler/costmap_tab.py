@@ -9,6 +9,7 @@ Right:  TF for the open clip (rover bag, URDF, mocap body ≡ marker link), a fr
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -48,6 +49,8 @@ class CState:
     saved_to: Path | None = None
     tf_cfg: gt.TfConfig = field(default_factory=gt.TfConfig)
     tf_loaded_once: bool = False
+    rover_pinned: Path | None = None    # rover bag chosen on the landing page (kept across clips)
+    auto_tf: bool = False               # load TF when the tab opens on a new clip (set by `preset`)
     geom: gt.ClipGeometry | None = None
     geom_info: dict = field(default_factory=dict)
     geom_clip: Path | None = None
@@ -320,18 +323,27 @@ def build(S, cfg, h: Hooks):
     def tf_status_text() -> str:
         if S.clip is None:
             return "open a clip in the Label tab"
+        if S.clip.is_video:
+            return "video clip: no rover data to project landmarks with"
         if current_geom() is None:
             return "TF not loaded for this clip"
         i = C.geom_info
         lines = [i["path"], f"rover bag: {Path(i['rover_bag']).name} · urdf: {i['urdf']}",
                  f"pose valid on {i['valid_frames']}/{len(S.clip)} frames · raw camera "
-                 f"{'rolled 180° vs' if i['flipped'] else 'same as'} {i['camera_frame']}"]
+                 f"{'rolled 180° vs' if i['flipped'] else 'same as'} {i['camera_frame']} ({i.get('camera_model', '?')})",
+                 f"camera clock offset {i.get('camera_time_offset_ms', 0):+.1f} ms · base Δ rpy "
+                 f"{i.get('base_correction_rpy_deg') or 'none'}"
+                 + (f" · rig calib: {Path(i['rig_calib_path']).name}" if i.get("rig_calib_path")
+                    else " · no rig_calib.json next to the rover bag (python -m rigcalib <session dir>)")]
         lines += i.get("notes", [])
         return "\n".join(lines)
 
     async def load_tf():
         if S.clip is None:
             ui.notify("open a clip in the Label tab first", type="warning")
+            return
+        if S.clip.is_video:
+            ui.notify("video clips have no rover data (TF / mocap)", type="warning")
             return
         C.tf_cfg.rover_bag = Path(rover_select.value) if rover_select.value else None
         C.tf_cfg.urdf = Path(urdf_input.value).expanduser() if urdf_input.value else None
@@ -363,8 +375,10 @@ def build(S, cfg, h: Hooks):
             return
         bags, C.geom, C.geom_info = res
         C.geom_clip, C.tf_loaded_once = clip.root, True
-        rover_select.set_options({"": "(auto: best overlap)"} | {str(b): f"{b.name} ({c:.0%})" for b, c in bags},
-                                 value=str(C.tf_cfg.rover_bag) if C.tf_cfg.rover_bag else "")
+        opts = {"": "(auto: best overlap)"} | {str(b): f"{b.name} ({c:.0%})" for b, c in bags}
+        if C.tf_cfg.rover_bag and str(C.tf_cfg.rover_bag) not in opts:
+            opts[str(C.tf_cfg.rover_bag)] = C.tf_cfg.rover_bag.name
+        rover_select.set_options(opts, value=str(C.tf_cfg.rover_bag) if C.tf_cfg.rover_bag else "")
         body_select.set_options({"": "(auto)"} | {b: b for b in C.geom_info["mocap_bodies"]},
                                 value=C.tf_cfg.mocap_body or "")
         marker_select.set_options({"": "(auto)"} | {m: m for m in C.geom_info["marker_candidates"]},
@@ -620,12 +634,12 @@ def build(S, cfg, h: Hooks):
                     marker_select = ui.select({"": "(auto)"}, value="", label="≡ URDF marker link",
                                               with_input=True).classes("w-1/2") \
                         .tooltip("the URDF link the mocap rigid body's origin is (e.g. mocap_origin_link)")
-                flip_select = ui.select({"auto": "auto (yes for 180° clips)", "yes": "yes", "no": "no"},
+                flip_select = ui.select({"auto": "auto (rig calib, else yes for 180° clips)", "yes": "yes", "no": "no"},
                                         value={None: "auto", True: "yes", False: "no"}[C.tf_cfg.camera_flipped],
                                         label="camera rolled 180° vs its TF frame?").classes("w-full") \
                     .tooltip("yes if the URDF / TF doesn't model the upside-down camera mount (landmarks then "
                              "appear point-mirrored in the preview)")
-                corr_input = ui.input("base correction: roll pitch yaw (deg), blank = none",
+                corr_input = ui.input("base correction: roll pitch yaw (deg), blank = rig calib / none",
                                       value=" ".join(f"{v:g}" for v in (C.tf_cfg.base_correction_rpy_deg or []))) \
                     .classes("w-full").tooltip(
                         "constant rotation Δ of the true base_link vs. the designed one (mocap pose through the URDF); "
@@ -678,8 +692,8 @@ def build(S, cfg, h: Hooks):
                           on_change=lambda e: setattr(C.seed, "occlusion_check", bool(e.value)))
                 ui.button("Seed clip", on_click=seed).props("dense color=primary")
                 report_label = ui.label(C.report).classes("text-xs text-grey-8")
-                ui.label("Objects are tagged with the landmark name and limited to the frames the landmark is in "
-                         "view. Prompts / masks show up in the Label tab; Propagate there to track prompted ones.") \
+                ui.label("Objects are tagged with the landmark name. Prompts / masks show up in the Label tab; "
+                         "Propagate there (over a frame window you choose) to track prompted ones.") \
                     .classes("text-xs text-grey-7")
 
     def on_show():
@@ -695,11 +709,45 @@ def build(S, cfg, h: Hooks):
 
     async def on_show_async():
         on_show()
-        if S.clip is not None and current_geom() is None and C.tf_loaded_once:
-            rover_select.set_value("")  # the previous clip's rover bag doesn't apply; re-detect it
+        if S.clip is not None and not S.clip.is_video and current_geom() is None and (C.tf_loaded_once or C.auto_tf):
+            # the previous clip's rover bag doesn't apply (re-detect it), unless one was picked for the session
+            rp = str(C.rover_pinned) if C.rover_pinned else ""
+            if rp and rp not in rover_select.options:
+                rover_select.set_options(rover_select.options | {rp: Path(rp).name})
+            rover_select.set_value(rp)
             await load_tf()  # same URDF / alias settings, new clip
+
+    async def preset(survey: Path | None = None, rover_bag: Path | None = None, urdf: Path | None = None):
+        """Set the tab up from the landing page (MastCam + rover bag + survey sessions): TF loads when the tab opens."""
+        C.rover_pinned = Path(rover_bag) if rover_bag else None
+        C.tf_cfg.rover_bag = C.rover_pinned
+        C.tf_cfg.urdf = Path(urdf) if urdf else None
+        urdf_input.set_value(str(urdf or ""))
+        rp = str(C.rover_pinned) if C.rover_pinned else ""
+        rover_select.set_options({"": "(auto: best overlap)"} | ({rp: Path(rp).name} if rp else {}), value=rp)
+        C.auto_tf = True
+        C.geom, C.geom_clip = None, None
+        if survey and (C.survey is None or Path(survey).resolve() != C.survey):
+            survey_path.set_value(str(survey))
+            while S.busy:  # e.g. the bag's topic is still being indexed
+                await asyncio.sleep(0.1)
+            await load(survey)
+
+    def unpin():
+        """A session without a rover bag of its own: auto-detect again, don't load TF by itself."""
+        if C.rover_pinned is not None:
+            C.rover_pinned, C.tf_cfg.rover_bag = None, None
+            rover_select.set_value("")
+        C.auto_tf = False
 
     rebuild()
     if C.survey is None and cfg.survey:
         ui.timer(0.1, lambda: load(cfg.survey), once=True)
-    return on_show_async
+    return TabApi(on_show=on_show_async, preset=preset, unpin=unpin)
+
+
+@dataclass
+class TabApi:
+    on_show: Callable       # async: the tab was opened
+    preset: Callable        # async preset(survey=, rover_bag=, urdf=)
+    unpin: Callable         # forget the session's rover bag
