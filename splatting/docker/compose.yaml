@@ -1,0 +1,35 @@
+# docker compose -f splatting/docker/compose.yaml run --rm splat <stage> ...
+# docker compose -f splatting/docker/compose.yaml up labeler        # http://127.0.0.1:8080
+#
+# clip.json / session.json store absolute bag paths, so the bag tree is mounted at the same path it has on the host
+# (PERCEPTION_DATA, default /home/rose/data/perception-data).
+x-common: &common
+  build:
+    context: ../..
+    dockerfile: splatting/docker/Dockerfile
+  image: deep-lunar-splat:cu130
+  gpus: all
+  shm_size: 4gb
+  working_dir: /workspace
+  user: "${UID:-1000}:${GID:-1000}"
+  environment:
+    - HOME=/tmp
+  volumes:
+    - ../..:/workspace
+    - ${PERCEPTION_DATA:-/home/rose/data/perception-data}:${PERCEPTION_DATA:-/home/rose/data/perception-data}:ro
+    - ${HF_CACHE:-~/.cache/huggingface}:/cache/huggingface
+    - torch-extensions:/cache/torch_extensions
+
+services:
+  splat:
+    <<: *common
+    entrypoint: ["python", "-m", "splatting"]
+
+  labeler:
+    <<: *common
+    entrypoint: ["python", "-m", "labeler", "--host", "0.0.0.0", "--no-browser"]
+    ports:
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  torch-extensions:
