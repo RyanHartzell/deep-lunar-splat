@@ -34,8 +34,10 @@ def main():
                     help="checkpoint labels.json + annotations.json this often when they changed (0 = off)")
     ap.add_argument("--video-max-width", type=int, default=1920,
                     help="video frames wider than this are downscaled on extraction (0 = full size)")
-    ap.add_argument("--prop-frames", type=int, default=30,
-                    help="default propagation window, frames from the current one (0 = to the clip's end)")
+    ap.add_argument("--prop-frames", type=int, default=15,
+                    help="default propagation reach, frames from the current one (capped by --max-window)")
+    ap.add_argument("--max-window", type=int, default=16,
+                    help="most frames SAM 2 holds / one propagation covers (bounds RAM: ~14 MB per frame)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--no-browser", action="store_true")
@@ -50,7 +52,8 @@ def main():
                         model=a.model, bf16=not a.fp32, rotate_180=not a.no_rotate,
                         survey_root=a.survey_root.resolve(), survey=a.survey.resolve() if a.survey else None,
                         urdf=a.urdf.resolve() if a.urdf else None, autosave_sec=a.autosave_sec,
-                        video_max_width=a.video_max_width, prop_frames=a.prop_frames))
+                        video_max_width=a.video_max_width, prop_frames=a.prop_frames,
+                        max_window=a.max_window))
     ui.run(root, host=a.host, port=a.port, title="SAM 2 labeler", reload=False, show=not a.no_browser,
            show_welcome_message=True)
 

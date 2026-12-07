@@ -48,7 +48,8 @@ class Config:
     urdf: Path | None = None                   # robot URDF for TF (Costmap tab)
     autosave_sec: float = 15.0                 # checkpoint labels this often when they changed (0 = off)
     video_max_width: int = 1920                # video frames wider than this are downscaled on extraction
-    prop_frames: int = 30                      # default propagation window (frames from the current one, 0 = all)
+    prop_frames: int = 15                      # default propagation reach (frames from the current one)
+    max_window: int = 16                       # SAM 2 holds at most this many frames: the propagation window cap
 
 
 @dataclass
@@ -80,7 +81,7 @@ class State:
     cancel: bool = False
     excluded: set = field(default_factory=set)          # objects left out of propagation (unchecked)
     prop_dir: str = "fwd"                               # propagation window: "fwd" / "bwd" / "both" from the frame
-    prop_frames: int = 30                               # ... this many frames (0 = to the clip's end / start)
+    prop_frames: int = 15                               # ... this many frames (capped by Config.max_window)
     prop_anchor: bool = True                            # seed from the included objects' masks on this frame
     cmap: object = None                                 # Costmap tab state (costmap_tab.CState)
     tab: str = "Label"
@@ -535,23 +536,35 @@ def build(cfg: Config):
             show_source()
 
         # ---------------- model ----------------
-        def _ensure_tracker(model_key: str):
+        def _ensure_tracker(model_key: str, window: tuple[int, int]):
             if S.tracker is None or S.tracker.model_id != MODELS.get(model_key, model_key):
                 S.tracker, S.session_clip = None, None
                 set_progress(0.1)
                 S.tracker = Sam2Tracker(model_key, bf16=cfg.bf16)
-            if S.session_clip != S.clip.root:
-                S.tracker.set_video((S.clip.load_rgb(i) for i in range(len(S.clip))), set_progress)
+            if S.session_clip != S.clip.root or not S.tracker.covers(*window):
+                S.session_clip = None
+                lo, hi = window
+                S.tracker.set_video((S.clip.load_rgb(i) for i in range(lo, hi + 1)), set_progress,
+                                    n_frames=hi - lo + 1, first=lo)
                 S.session_clip = S.clip.root
 
-        async def ensure_tracker() -> bool:
+        def _ready(window) -> bool:
+            return bool(S.tracker and S.session_clip == S.clip.root and S.tracker.covers(*window)
+                        and S.tracker.model_id == MODELS.get(model_select.value))
+
+        async def ensure_tracker(window: tuple[int, int] | None = None) -> bool:
+            """Model loaded and the SAM 2 session holding `window` (default: the propagation window here)."""
             if not S.clip:
                 ui.notify("open a clip first", type="warning")
                 return False
-            if S.tracker and S.session_clip == S.clip.root and S.tracker.model_id == MODELS.get(model_select.value):
+            window = window or prop_window()
+            if _ready(window):
                 return True
-            await job(f"loading SAM 2.1 {model_select.value} + clip", _ensure_tracker, model_select.value)
-            ok = S.tracker is not None and S.session_clip == S.clip.root
+            loaded = S.tracker is not None and S.tracker.model_id == MODELS.get(model_select.value)
+            await job(f"loading frames {window[0]}–{window[1]}" if loaded else
+                      f"loading SAM 2.1 {model_select.value} + frames {window[0]}–{window[1]}",
+                      _ensure_tracker, model_select.value, window)
+            ok = _ready(window)
             model_status.set_text(f"{S.tracker.model_id} ({'bf16' if S.tracker.bf16 else 'fp32'})" if ok else "not loaded")
             return ok
 
@@ -699,11 +712,15 @@ def build(cfg: Config):
 
         # ---------------- propagation / save ----------------
         def prop_window() -> tuple[int, int]:
-            """[lo, hi] frames the next Propagate covers: N frames forward / backward / both ways from this one."""
+            """[lo, hi] frames the next Propagate covers: N frames forward / backward / both ways from this one,
+            at most cfg.max_window frames in all (the SAM 2 session holds only this window)."""
             n = len(S.clip) if S.clip else 1
-            f, k = S.frame, max(int(S.prop_frames or 0), 0)
-            lo = f if S.prop_dir == "fwd" else (0 if k == 0 else max(0, f - k))
-            hi = f if S.prop_dir == "bwd" else (n - 1 if k == 0 else min(n - 1, f + k))
+            f, W = S.frame, max(int(cfg.max_window), 2)
+            k = min(max(int(S.prop_frames or 0), 1), W - 1)
+            if S.prop_dir == "both":
+                k = min(k, (W - 1) // 2)
+            lo = f if S.prop_dir == "fwd" else max(0, f - k)
+            hi = f if S.prop_dir == "bwd" else min(n - 1, f + k)
             return lo, hi
 
         def set_prop(**kw):
@@ -742,7 +759,7 @@ def build(cfg: Config):
                 ui.notify(f"nothing to track in frames {lo}–{hi}: no included object has prompts there"
                           + (" or a mask on this frame" if S.prop_anchor else ""), type="warning")
                 return
-            if not await ensure_tracker():
+            if not await ensure_tracker((lo, hi)):
                 return
             res = await job("propagating", _propagate, store, prompts, (lo, hi), anchors)
             if res is not None:
@@ -907,7 +924,8 @@ def build(cfg: Config):
                             ui.label("SAM 2.1").classes("text-weight-bold")
                             model_select = ui.select(list(MODELS), value=cfg.model, label="checkpoint").classes("w-full").mark("model")
                             model_status = ui.label("not loaded").classes("mono")
-                            ui.button("Load model + clip", on_click=ensure_tracker).props("dense")
+                            ui.button("Load model + window", on_click=lambda: ensure_tracker()).props("dense") \
+                                .tooltip(f"load SAM 2 and the frames of the propagation window here (≤ {cfg.max_window})")
                         ui.label("Landmark prompts / masks from a survey: Costmap tab").classes("text-xs text-grey-7 px-1")
 
                     # ---- centre: frame ----
@@ -951,10 +969,13 @@ def build(cfg: Config):
                                                        value=S.prop_dir,
                                                        on_change=lambda e: set_prop(prop_dir=e.value)) \
                                     .props("dense no-caps size=sm").tooltip("direction from the current frame (w)")
-                                ui.number("frames", value=S.prop_frames, min=0, step=10, format="%d",
-                                          on_change=lambda e: set_prop(prop_frames=int(e.value or 0))) \
+                                ui.number("frames", value=min(S.prop_frames, cfg.max_window - 1), min=1,
+                                          max=cfg.max_window - 1, step=1, format="%d",
+                                          on_change=lambda e: set_prop(prop_frames=int(e.value or 1))) \
                                     .props("dense").classes("w-24") \
-                                    .tooltip("how far from the current frame (each way for ↔); 0 = to the clip's end")
+                                    .tooltip(f"how far from the current frame (each way for ↔); the window is at most "
+                                             f"{cfg.max_window} frames (SAM 2 holds only that window), so propagate "
+                                             f"long ranges in chunks")
                                 ui.switch("seed from masks here", value=S.prop_anchor,
                                           on_change=lambda e: set_prop(prop_anchor=bool(e.value))) \
                                     .props("dense").tooltip(
