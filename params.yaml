@@ -1,0 +1,30 @@
+# Dataset registry + algorithm parameters. A dataset is one labeler clip dir (clip.json, frames/, masks/, semantic/, labels.json).
+# `clip` must be inside the repo (the labeler writes data/labels/...; a symlink to it works).
+datasets:
+  mastcam:
+    clip: data/labels/mastcam
+    label: Rover mastcam
+    camera: known          # known: K, D from clip.json | self: SfM estimates an OPENCV camera (no calibration, e.g. GoPro video)
+    retrieval: 20          # NetVLAD pairs per image (sequential +-5 neighbours are always added)
+    mip_eval: --eval       # mip-splatting: hold out test views ("" = train on all)
+    sparsegs_data_device: cuda
+  gopro:
+    clip: data/labels/gopro
+    label: GoPro walk-through
+    camera: self
+    retrieval: 25
+    mip_eval: ""
+    sparsegs_data_device: cpu   # ~600 full-res views do not fit on the GPU
+
+src: mastcam               # splat that is aligned onto ...
+ref: gopro                 # ... the reference splat (shares ArUco tags with it; also defines metric scale + ground plane)
+iteration: 30000
+classes: rock crater          # space separated; the label classes to export one highlighted splat for
+
+sfm: {window: 5}
+depth: {process_res: 1008}
+scale: {marker_size: 0.10, min_views: 2}
+ground: {thresh_m: 0.03, seed: 0}
+align: {marker_size: 0.10}
+lift: {depth_tol: 0.10, border: 4, min_votes: 2, min_share: 0.25}
+match: {max_dist: 0.6}      # reference-frame units; a farther centroid pair is not a match (the Hungarian solver always pairs something)

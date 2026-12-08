@@ -1,0 +1,312 @@
+# deep-lunar-splat, second half: labelled clips -> COLMAP -> 3DGS -> lifted labels -> queryable, aligned, metric splats.
+# The first half (labeler/) is interactive and is not a stage; its clip dirs are this pipeline's inputs (params.yaml: datasets.*.clip).
+#   dvc dag            # the graph          dvc repro            # everything          dvc repro lift_mip@gopro   # one branch
+#   dvc metrics show   # coverage, scale, ground, alignment, match, lift statistics
+vars:
+  - tools.yaml
+stages:
+  # ---- per dataset: clip -> scene --------------------------------------------------------------------------
+  prepare:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.hloc_py} -m semlift.prepare --clip ${item.clip} --out data/work/${key}/prep --camera ${item.camera}
+      deps:
+        - ${item.clip}
+        - semlift/prepare.py
+        - semlift/common.py
+      params:
+        - datasets.${key}.camera
+      outs:
+        - data/work/${key}/prep
+  sfm:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.hloc_py} -m semlift.sfm --prep data/work/${key}/prep --out data/work/${key}/colmap --camera ${item.camera} --retrieval ${item.retrieval} --window ${sfm.window}
+      deps:
+        - data/work/${key}/prep
+        - semlift/sfm.py
+        - semlift/common.py
+      params:
+        - datasets.${key}.camera
+        - datasets.${key}.retrieval
+        - sfm
+      outs:
+        - data/work/${key}/colmap
+  scene:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.hloc_py} -m semlift.build_scene --prep data/work/${key}/prep --colmap data/work/${key}/colmap --out data/work/${key}/scene --camera ${item.camera}
+      deps:
+        - data/work/${key}/prep
+        - data/work/${key}/colmap
+        - semlift/build_scene.py
+        - semlift/common.py
+      params:
+        - datasets.${key}.camera
+      outs:
+        - data/work/${key}/scene
+  depth:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.da3_py} -m semlift.depth --scene data/work/${key}/scene --out data/work/${key}/depth --repo ${tools.da3_repo} --process_res ${depth.process_res}
+      deps:
+        - data/work/${key}/scene
+        - semlift/depth.py
+        - semlift/common.py
+      params:
+        - depth
+      outs:
+        - data/work/${key}/depth
+  scale:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.da3_py} -m semlift.scale --scene data/work/${key}/scene --crpnvs ${tools.crpnvs} --out data/work/${key}/scale.json --label ${key} --marker_size ${scale.marker_size} --min_views ${scale.min_views}
+      deps:
+        - data/work/${key}/scene
+        - semlift/scale.py
+        - semlift/common.py
+      params:
+        - scale
+      outs:
+        - data/work/${key}/scale.json
+
+  # ---- per dataset x variant: 3DGS -> lifted labels -> highlighted splats ---------------------------------
+  train_mip:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.mip_py} -m semlift.train --variant mip --repo ${tools.mip_repo} --scene data/work/${key}/scene --run data/work/${key}/mip --iterations ${iteration} ${item.mip_eval}
+      deps:
+        - data/work/${key}/scene
+        - semlift/train.py
+        - semlift/common.py
+      params:
+        - iteration
+        - datasets.${key}.mip_eval
+      outs:
+        - data/work/${key}/mip/model
+        - data/work/${key}/mip/train.log:
+            cache: false
+  train_sparsegs:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.sparsegs_py} -m semlift.train --variant sparsegs --repo ${tools.sparsegs_repo} --scene data/work/${key}/scene --depth data/work/${key}/depth --run data/work/${key}/sparsegs --iterations ${iteration} --data_device ${item.sparsegs_data_device}
+      deps:
+        - data/work/${key}/scene
+        - data/work/${key}/depth
+        - semlift/train.py
+        - semlift/common.py
+      params:
+        - iteration
+        - datasets.${key}.sparsegs_data_device
+      outs:
+        - data/work/${key}/sparsegs/model
+        - data/work/${key}/sparsegs/train.log:
+            cache: false
+  lift_mip:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.mip_py} -m semlift.lift --variant mip --repo ${tools.mip_repo} --run data/work/${key}/mip --scene data/work/${key}/scene --masks data/work/${key}/scene/masks --labels ${item.clip}/labels.json --out data/work/${key}/mip/labels --iteration ${iteration} --depth_tol ${lift.depth_tol} --border ${lift.border} --min_votes ${lift.min_votes} --min_share ${lift.min_share}
+      deps:
+        - data/work/${key}/mip/model
+        - data/work/${key}/scene
+        - ${item.clip}/labels.json
+        - semlift/lift.py
+        - semlift/common.py
+        - semlift/gsutil.py
+      params:
+        - iteration
+        - lift
+      outs:
+        - data/work/${key}/mip/labels
+  lift_sparsegs:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.sparsegs_py} -m semlift.lift --variant sparsegs --repo ${tools.sparsegs_repo} --run data/work/${key}/sparsegs --scene data/work/${key}/scene --depth data/work/${key}/depth --masks data/work/${key}/scene/masks --labels ${item.clip}/labels.json --out data/work/${key}/sparsegs/labels --iteration ${iteration} --depth_tol ${lift.depth_tol} --border ${lift.border} --min_votes ${lift.min_votes} --min_share ${lift.min_share}
+      deps:
+        - data/work/${key}/sparsegs/model
+        - data/work/${key}/scene
+        - data/work/${key}/depth
+        - ${item.clip}/labels.json
+        - semlift/lift.py
+        - semlift/common.py
+        - semlift/gsutil.py
+      params:
+        - iteration
+        - lift
+      outs:
+        - data/work/${key}/sparsegs/labels
+  query_mip:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.mip_py} -m semlift.query --ply data/work/${key}/mip/model/point_cloud/iteration_${iteration}/point_cloud.ply --labels data/work/${key}/mip/labels --out data/work/${key}/mip/query --classes ${classes}
+      deps:
+        - data/work/${key}/mip/model
+        - data/work/${key}/mip/labels
+        - semlift/query.py
+        - semlift/common.py
+        - semlift/gsutil.py
+      params:
+        - iteration
+        - classes
+      outs:
+        - data/work/${key}/mip/query
+  query_sparsegs:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.mip_py} -m semlift.query --ply data/work/${key}/sparsegs/model/point_cloud/iteration_${iteration}/point_cloud.ply --labels data/work/${key}/sparsegs/labels --out data/work/${key}/sparsegs/query --classes ${classes}
+      deps:
+        - data/work/${key}/sparsegs/model
+        - data/work/${key}/sparsegs/labels
+        - semlift/query.py
+        - semlift/common.py
+        - semlift/gsutil.py
+      params:
+        - iteration
+        - classes
+      outs:
+        - data/work/${key}/sparsegs/query
+  conops_mip:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.mip_py} -m semlift.conops --variant mip --repo ${tools.mip_repo} --run data/work/${key}/mip --scene data/work/${key}/scene --labels data/work/${key}/mip/labels --label "${item.label}" --iteration ${iteration} --out data/videos/conops_${key}_mip.mp4
+      deps:
+        - data/work/${key}/scene
+        - data/work/${key}/mip/model
+        - data/work/${key}/mip/labels
+        - semlift/conops.py
+        - semlift/common.py
+        - semlift/gsutil.py
+        - semlift/video.py
+      params:
+        - iteration
+        - datasets.${key}.label
+      outs:
+        - data/videos/conops_${key}_mip.mp4
+  conops_sparsegs:
+    foreach: ${datasets}
+    do:
+      cmd: ${tools.sparsegs_py} -m semlift.conops --variant sparsegs --repo ${tools.sparsegs_repo} --run data/work/${key}/sparsegs --scene data/work/${key}/scene --depth data/work/${key}/depth --labels data/work/${key}/sparsegs/labels --label "${item.label}" --iteration ${iteration} --out data/videos/conops_${key}_sparsegs.mp4
+      deps:
+        - data/work/${key}/scene
+        - data/work/${key}/sparsegs/model
+        - data/work/${key}/sparsegs/labels
+        - data/work/${key}/depth
+        - semlift/conops.py
+        - semlift/common.py
+        - semlift/gsutil.py
+        - semlift/video.py
+      params:
+        - iteration
+        - datasets.${key}.label
+      outs:
+        - data/videos/conops_${key}_sparsegs.mp4
+
+  # ---- cross-camera: ground plane, alignment, world frame, comparison ---------------------------------------
+  ground:
+    cmd: ${tools.hloc_py} -m semlift.ground --scene data/work/${ref}/scene --scale data/work/${ref}/scale.json --out data/work/${ref}/ground.json --thresh_m ${ground.thresh_m} --seed ${ground.seed}
+    deps:
+      - data/work/${ref}/scene
+      - data/work/${ref}/scale.json
+      - semlift/ground.py
+      - semlift/common.py
+    params:
+      - ref
+      - ground
+    outs:
+      - data/work/${ref}/ground.json
+  align:
+    cmd: ${tools.mip_py} -m semlift.align --crpnvs ${tools.crpnvs} --src_scene data/work/${src}/scene --dst_scene data/work/${ref}/scene --src_ply data/work/${src}/mip/model/point_cloud/iteration_${iteration}/point_cloud.ply --out data/align --marker_size ${align.marker_size}
+    deps:
+      - data/work/${src}/scene
+      - data/work/${ref}/scene
+      - data/work/${src}/mip/model
+      - semlift/align.py
+      - semlift/common.py
+    params:
+      - src
+      - ref
+      - iteration
+      - align
+    outs:
+      - data/align/transform.json
+      - data/align/aligned.ply
+      - data/align/align.log
+  match:
+    cmd: ${tools.mip_py} -m semlift.match --src_ply data/align/aligned.ply --ref_ply data/work/${ref}/mip/model/point_cloud/iteration_${iteration}/point_cloud.ply --src_labels data/work/${src}/mip/labels --ref_labels data/work/${ref}/mip/labels --max_dist ${match.max_dist} --out data/align/matches.json
+    deps:
+      - data/align/aligned.ply
+      - data/work/${ref}/mip/model
+      - data/work/${src}/mip/labels
+      - data/work/${ref}/mip/labels
+      - semlift/match.py
+      - semlift/common.py
+    params:
+      - match
+      - ref
+      - iteration
+    outs:
+      - data/align/matches.json
+  world:
+    foreach:
+      - mip
+      - sparsegs
+    do:
+      cmd: ${tools.mip_py} -m semlift.world --crpnvs ${tools.crpnvs} --transform data/align/transform.json --ground data/work/${ref}/ground.json --src_name ${src} --ref_name ${ref} --src_query data/work/${src}/${item}/query --ref_query data/work/${ref}/${item}/query --classes ${classes} --out data/world/${item}
+      deps:
+        - data/align/transform.json
+        - data/work/${ref}/ground.json
+        - data/work/${src}/${item}/query
+        - data/work/${ref}/${item}/query
+        - semlift/world.py
+        - semlift/align.py
+        - semlift/common.py
+      params:
+        - src
+        - ref
+        - classes
+      outs:
+        - data/world/${item}
+  compare:
+    cmd: ${tools.mip_py} -m semlift.compare --repo ${tools.mip_repo} --src_ply data/align/aligned.ply --ref_ply data/work/${ref}/mip/model/point_cloud/iteration_${iteration}/point_cloud.ply --src_labels data/work/${src}/mip/labels --ref_labels data/work/${ref}/mip/labels --matches data/align/matches.json --transform data/align/transform.json --ground data/work/${ref}/ground.json --align_log data/align/align.log --src_name ${src} --ref_name ${ref} --out data/videos/compare_${src}_vs_${ref}.mp4
+    deps:
+      - data/work/${ref}/mip/model
+      - data/align/align.log
+      - data/align/aligned.ply
+      - data/align/matches.json
+      - data/align/transform.json
+      - data/work/${ref}/ground.json
+      - data/work/${ref}/mip/labels
+      - data/work/${src}/mip/labels
+      - semlift/compare.py
+      - semlift/common.py
+      - semlift/gsutil.py
+      - semlift/video.py
+    params:
+      - src
+      - ref
+      - iteration
+    outs:
+      - data/videos/compare_${src}_vs_${ref}.mp4
+  metrics:
+    cmd: ${tools.da3_py} -m semlift.metrics --work data/work --align data/align --world data/world --crpnvs ${tools.crpnvs} --out metrics.json --datasets ${src} ${ref} --variants mip sparsegs --src ${src} --ref ${ref}
+    deps:
+      - data/work/${src}/scene
+      - data/work/${ref}/scene
+      - data/work/${src}/scale.json
+      - data/work/${ref}/scale.json
+      - data/work/${ref}/ground.json
+      - data/align/transform.json
+      - data/align/matches.json
+      - data/work/${src}/mip/labels
+      - data/work/${ref}/mip/labels
+      - data/work/${src}/sparsegs/labels
+      - data/work/${ref}/sparsegs/labels
+      - data/world/mip
+      - semlift/metrics.py
+      - semlift/common.py
+    params:
+      - src
+      - ref
+    metrics:
+      - metrics.json:
+          cache: false

@@ -182,3 +182,77 @@ The labeler (Costmap tab) and `python -m splatting prepare` load it automaticall
 it: Δ, the measured camera mount (instead of the "camera rolled 180°?" guess), camera pose lookups at
 `stamp + camera offset`, aliases and the marker link. Values set explicitly in the UI / CLI still win.
 `labeler/imu_calib.py` remains the Δ estimator; `rigcalib/` (`sync.py`, `streams.py`, `estimate.py`) does the rest.
+
+---
+
+# Semantic splat pipeline (`semlift/`, `dvc.yaml`)
+
+The labeler is the first half. Its clip dirs are the input of the second half: SfM, 3D Gaussian splatting, **lifting the 2D
+instance labels onto the Gaussians** (so a query for "rock" or "crater" highlights those instances in the RGB splat), metric
+and ground-plane alignment of splats from different cameras, and a side-by-side comparison. Labelling stays interactive
+(`python -m labeler`); everything after it is one DVC pipeline.
+
+```
+ labeler clip dir ──prepare──▶ prep ──sfm (hloc)──▶ colmap ──scene──▶ scene ─┬─depth (DA3)──▶ depth ─┐
+ (params.yaml: datasets.*.clip)                                              ├─scale (ArUco tags)     │
+                                                                             └────────────┬───────────┘
+                                          train_mip / train_sparsegs  ◀───────────────────┘
+                                                   │
+                                          lift_* (2D masks → Gaussians) ─▶ query_* (highlighted PLY per class) ─▶ conops_* (video)
+                                                   │
+        ground (plane + metric scale of the reference) · align (src splat → reference, ArUco) · match (instance ↔ instance)
+                                                   └──▶ world@mip / world@sparsegs (Z-up metres) · compare (video) · metrics (metrics.json)
+```
+
+## Run
+```bash
+# 1. label clips with the labeler (or reuse existing ones), then point params.yaml `datasets.<name>.clip` at them
+#    (the clip dir must be inside the repo; the labeler writes data/labels/..., a symlink to it works)
+# 2. edit tools.yaml: the Python env and repo locations on your machine
+pip install dvc                  # any env, only drives the stages
+dvc repro                        # everything (training is long; the GPU stages need ~24 GB for SparseGS on full-res video)
+dvc repro lift_mip@gopro         # one stage and what it needs
+dvc dag                          # the graph
+dvc metrics show                 # coverage score, tag scale, ground plane, alignment, matches, labelled Gaussians
+```
+Each stage is `python -m semlift.<module>` and takes all parameters on the command line (`--help`), so any stage can be run
+without DVC. Parameters live in `params.yaml` (thresholds, which datasets, the source/reference pair); machine paths in `tools.yaml`.
+
+## Environments
+The stages need different CUDA/Python stacks, so they run in separate envs listed in `tools.yaml`. They are **not** merged into
+`pyproject.toml` (that file is for the labeler).
+
+| `tools.yaml` | needs | used by |
+|---|---|---|
+| `hloc_py` | hloc, pycolmap, cv2 | prepare, sfm, scene, ground |
+| `mip_py` + `mip_repo` | mip-splatting (torch, diff-gaussian-rasterization), plyfile, scipy, cv2 | train_mip, lift_mip, query_*, conops_mip, align, match, world, compare |
+| `sparsegs_py` + `sparsegs_repo` | SparseGS (its own rasterizer) | train_sparsegs, lift_sparsegs, conops_sparsegs |
+| `da3_py` + `da3_repo` | Depth-Anything-3, pycolmap, cv2.aruco, Python >= 3.9 | depth, scale, metrics |
+| `crpnvs` | a checkout of [rose-crpnvs](https://github.com/RoSE-Lab-Admin/rose-crpnvs) (not vendored): `align.py`, `check_scale.py`, `compute_cs.py` | scale, align, world, metrics |
+
+## Data layout (`data/` is git-ignored; DVC tracks it)
+```
+data/work/<dataset>/{prep,colmap,scene,depth,scale.json}      per camera
+data/work/<dataset>/<mip|sparsegs>/{model,labels,query,scene,train.log}
+data/work/<reference>/ground.json                             plane + metres-per-unit of the reference camera
+data/align/{transform.json,aligned.ply,matches.json}          source -> reference frame
+data/world/<variant>/<dataset>_query_<class>_world.ply        highlighted splats, both cameras, Z-up metres   <- open these
+data/videos/*.mp4   metrics.json
+```
+`<run>/scene` holds symlinks only (images, sparse, depths); `lift`/`query` rebuild it, so a machine that pulled just the model and
+the scene can still run them.
+
+## What the stages assume
+- **Mask format**: `masks/*.png` are uint16 instance ids (= `objects[].id` in `labels.json`), `semantic/*.png` class ids. Masks are
+  undistorted together with the images (nearest neighbour).
+- **Intrinsics**: `camera: known` reads K, D from `clip.json` (and mirrors cx, cy and flips p1, p2 when `image_rotation_deg` is 180,
+  because K/D describe the raw sensor); `camera: self` (e.g. GoPro video) lets SfM estimate an OPENCV camera and undistorts afterwards.
+- **Lifting**: each Gaussian centre votes in every labelled view for the mask instance under it if it is not occluded
+  (depth-tested against the rendered, alpha-normalised depth); masks are eroded so boundaries do not vote. Large shallow, semi-transparent
+  structures (craters) get few centre votes in sparse reconstructions, so crater highlights are patchier than rock highlights.
+- **Metric scale / ground** come from the ArUco tags of the reference camera (`marker_size`, default 0.10 m) and a RANSAC plane through
+  its sparse points. They are only as good as the tags: check `dvc metrics show` (`scale.*.scale_spread_pct`, `ground.plane_rms_cm`).
+- **Alignment** uses the tags both cameras see (`align.log` lists them). With only two shared tags the match is thin; `match` therefore
+  also checks it independently with instance centroids (`metrics.json: match.dist_cm`). rose-crpnvs' ICP refinement is skipped
+  because it degraded the marker residual here, and mip-splatting's `filter_3D` is rescaled by this repo (rose-crpnvs does not).
+- BAGS is not wired in. `splatting/` on `feature/deep-splatting-pipeline` is a separate gsplat-based pipeline; the two do not share code.
