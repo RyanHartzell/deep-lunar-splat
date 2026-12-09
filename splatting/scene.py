@@ -60,6 +60,19 @@ class PrepareConfig:
     seed_stride: int = 2                   # use every n-th pixel of a view's depth for seeds
     crop_workspace: float | None = None    # drop seeds outside the flag polygon grown by this (m); None = keep all
     max_dt_ms: float = 12.0                # colour <-> depth header-stamp match tolerance
+    # ---- input source ----
+    source: str = "auto"                   # auto (video clip -> sfm, bag clip -> ros) | ros | sfm
+    labels: Path | None = None             # labeled clip whose annotations.json gives the keyframe masks; None = clip.
+                                           # Frames are matched by source index (video frame / bag message), so a
+                                           # stride-250 label clip maps onto a stride-25 dense clip of the same video.
+    # ---- sfm source (RGB only, COLMAP) ----
+    sfm_camera_model: str = "OPENCV"       # one camera for the clip: OPENCV | OPENCV_FISHEYE | SIMPLE_RADIAL | ...
+    sfm_mapper: str = "auto"               # auto (global if pycolmap has it) | global | incremental
+    sfm_overlap: int = 10                  # sequential matching: each frame against the next N (+ quadratic)
+    sfm_max_image_size: int = 1920
+    sfm_min_track: int = 3                 # seed / depth points seen by at least this many frames
+    sfm_max_error: float = 2.0             # ... with a mean reprojection error below this (px)
+    align: str = "auto"                    # auto | tags | none: SfM frame -> survey `world` from labeled objects
 
 
 @dataclass
@@ -112,10 +125,28 @@ class Scene:
             return np.zeros((h, w), np.float32)
         return cv2.imread(str(p), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000.0
 
+    @property
+    def label_clip(self) -> Clip:
+        """The clip holding annotations.json (the scene clip itself unless prepared with --labels)."""
+        return Clip.open(Path(self.meta.get("label_clip") or self.meta["clip"]))
+
+    def mask_depth(self, i: int) -> np.ndarray:
+        """Depth used to assign pixels to chunks: the dense cover depth of SfM scenes (whose depth/ is sparse),
+        else the sensor depth."""
+        p = self.root / "cover" / f"{i:06d}.png"
+        if p.is_file():
+            return cv2.imread(str(p), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000.0
+        return self.depth(i)
+
     def seeds(self) -> dict[str, np.ndarray]:
         return dict(np.load(self.root / "seeds.npz"))
 
     def undistorter(self) -> Undistorter:
+        cc = self.meta["camera"].get("colmap_camera")
+        if cc is not None:
+            from .sfm import colmap_undistort_maps
+            K, Kn, m1, m2, wh = colmap_undistort_maps(cc, self.meta["camera"]["scale"])
+            return Undistorter(K, np.zeros(4), Kn, wh, m1, m2)
         return Undistorter.from_camera_info(self.meta["camera"]["raw_camera_info"], self.meta["camera"]["scale"])
 
     @property
@@ -139,6 +170,17 @@ def build_geometry(clip: Clip, tf_cfg: gt.TfConfig, aliases: list[str]) -> tuple
     return geom, info
 
 
+def frame_key(clip: Clip, i: int) -> tuple:
+    """Identity of clip frame i in its source (video frame index / bag message index), so clips extracted from the
+    same source with different strides can be matched frame by frame."""
+    fr = clip.frames[i]
+    if "video_idx" in fr:
+        return ("video", int(fr["video_idx"]))
+    if "bag_idx" in fr:
+        return ("bag", int(fr["bag_idx"]))
+    return ("stamp", int(fr["stamp_ns"]))
+
+
 def _views_wanted(cfg: PrepareConfig, n: int, annotated: set[int]) -> list[int]:
     if cfg.views == "annotated":
         return sorted(i for i in annotated if i < n)
@@ -149,10 +191,22 @@ def _views_wanted(cfg: PrepareConfig, n: int, annotated: set[int]) -> list[int]:
 
 
 def prepare(cfg: PrepareConfig, log=print) -> Scene:
+    """Dispatch on the input: ROS bags with mocap poses + RealSense depth (`ros`), or RGB frames only, posed with
+    COLMAP (`sfm`; any video clip, or a bag clip with --source sfm)."""
+    clip = Clip.open(cfg.clip)
+    src = cfg.source if cfg.source != "auto" else ("sfm" if clip.is_video else "ros")
+    if src == "ros" and clip.is_video:
+        raise ValueError("video clips have no rover TF / depth: use --source sfm (or auto)")
+    log(f"prepare: {clip.root.name} ({'video' if clip.is_video else 'bag'} clip, {len(clip)} frames) via {src}")
+    if src == "sfm":
+        from .scene_sfm import prepare_sfm
+        return prepare_sfm(cfg, log)
+    return _prepare_ros(cfg, log)
+
+
+def _prepare_ros(cfg: PrepareConfig, log=print) -> Scene:
     t_start = time.time()
     clip = Clip.open(cfg.clip)
-    if clip.is_video:
-        raise ValueError("video clips have no poses / depth: prepare needs a MastCam bag clip")
     sess = read_session(clip.root)
     rover = cfg.rover_bag or (Path(sess["rover_bag"]) if sess.get("rover_bag") else None)
     survey = cfg.survey or (Path(sess["survey"]) if sess.get("survey") else None)

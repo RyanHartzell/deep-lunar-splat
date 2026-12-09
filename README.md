@@ -160,25 +160,11 @@ open clip and saves:
 
 Landmarks that already have an object (same class + tag) are skipped, or replaced if *existing objects = replace*.
 
-## Rig calibration (`python -m rigcalib`)
+## Related tools in this repo
 
-Time and geometry of every stream against the mocap rigid body, once per recording session:
-
-```
-python -m rigcalib <session dir> --alias realsense_front_link=realsense_link --marker-link mocap_1_link
-```
-
-writes `<session dir>/rig_calib.json` (next to the rover bag). Mocap header stamps are the reference clock
-(`t_mocap = header.stamp + offset`); geometry is in the true rover body frame (+x forward, +y left, +z up).
-
-- **Δ (base correction)**: IMU gravity → roll / pitch, straight-line driving direction from mocap → yaw.
-- **IMU clock**: |ω| cross-correlation vs the differentiated mocap pose, refined on the ω vectors.
-- **Odometry clock**: forward speed along the true +x and yaw rate vs mocap (also reports odometry scale factors).
-- **Camera clock + mount**: depth-scaled visual odometry (LK tracks + depth + PnP) gives the optical frame's ω and v;
-  |ω| sets the clock, ω_b = R_bc ω_c gives the mount rotation, R_bc v_c = v_b + ω_b × p_bc the lever arm (x, y).
-  Depth shares the RealSense clock (colour/depth stamps pair within ~0.1 ms) and gets the same offset.
-
-The labeler (Costmap tab) and `python -m splatting prepare` load it automatically when their rover bag sits next to
-it: Δ, the measured camera mount (instead of the "camera rolled 180°?" guess), camera pose lookups at
-`stamp + camera offset`, aliases and the marker link. Values set explicitly in the UI / CLI still win.
-`labeler/imu_calib.py` remains the Δ estimator; `rigcalib/` (`sync.py`, `streams.py`, `estimate.py`) does the rest.
+- [`rigcalib/`](rigcalib/README.md): `python -m rigcalib <session dir>` calibrates the clocks and mounts of the IMU,
+  odometry and MastCam colour / depth against the mocap rigid body (true rover frame +x forward, +y left, +z up) and
+  writes `rig_calib.json` next to the rover bag. The Costmap tab and `splatting prepare` apply it automatically.
+- [`splatting/`](splatting/README.md): `python -m splatting <stage>` builds metric, language-queryable Gaussian
+  splats from labeled MastCam clips + Rosey bags (`prepare` → `train` → `features` → `train-features` →
+  `render` / `bev` / `view` / `check`), with per-run logs and `status`.

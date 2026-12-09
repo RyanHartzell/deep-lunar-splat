@@ -169,7 +169,7 @@ def render_views(scene, out: Path, feature: str | None = None, views: list[int] 
         r = model.render_view(scene.T_wc(i), K, wh)
         gt = scene.image(i)
         rgb = (r["rgb"] * 255).astype(np.uint8)
-        d = scene.depth(i)
+        d = scene.mask_depth(i)
         m = d > 0
         if m.any():
             mse = np.mean((r["rgb"][m] - gt[m] / 255.0) ** 2)

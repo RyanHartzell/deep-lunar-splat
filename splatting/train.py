@@ -77,7 +77,7 @@ def _load_views(scene, chunk, part: Partition, views: list[int], device: str):
     K = scene.K
     for v in views:
         d = scene.depth(v)
-        m = chunk_pixel_mask(d, K, scene.T_wc(v), chunk, part.halo / 2)
+        m = chunk_pixel_mask(scene.mask_depth(v), K, scene.T_wc(v), chunk, part.halo / 2)
         data[v] = (torch.from_numpy(scene.image(v)).pin_memory(), torch.from_numpy(d).pin_memory(),
                    torch.from_numpy(m).pin_memory())
     return data
@@ -241,7 +241,7 @@ def train_features(scene, feature: str, cfg: FeatureTrainConfig, chunks: list[in
             tg = {}
             for v in views:
                 t = cv2.imread(str(fdir / "targets" / f"{v:06d}.png"), cv2.IMREAD_UNCHANGED).astype(np.int64)
-                m = chunk_pixel_mask(scene.depth(v), scene.K, scene.T_wc(v), c, part.halo / 2)
+                m = chunk_pixel_mask(scene.mask_depth(v), scene.K, scene.T_wc(v), c, part.halo / 2)
                 t[~m] = 0
                 tg[v] = torch.from_numpy(t).pin_memory()
             vmats = {v: _viewmat(scene, v, device) for v in views}

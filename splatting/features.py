@@ -212,14 +212,20 @@ class Segment:
 def keyframe_masks(scene) -> dict[int, list[tuple[Segment, np.ndarray]]]:
     """{scene view: [(segment, mask in the training camera)]} for every annotated view, in draw order
     (stuff first, then larger before smaller), from the clip's annotations.json."""
-    clip = scene.clip
-    ann = json.loads((clip.root / "annotations.json").read_text())
+    from .scene import frame_key
+
+    clip, label = scene.clip, scene.label_clip
+    ann = json.loads((label.root / "annotations.json").read_text())
     cats = {c["id"]: c["name"] for c in ann["categories"]}
+    # label clip frame -> scene clip frame by source index (same clip: identity)
+    keymap = {frame_key(clip, i): i for i in range(len(clip))}
     by_frame: dict[int, list[dict]] = {}
     for a in ann["annotations"]:
-        by_frame.setdefault(a["image_id"], []).append(a)
+        f = keymap.get(frame_key(label, a["image_id"]))
+        if f is not None:
+            by_frame.setdefault(f, []).append(a)
     und = scene.undistorter()
-    rot = clip.rotation_deg
+    rot = label.rotation_deg
     out = {}
     for v in scene.views:
         if v.clip_idx not in by_frame:

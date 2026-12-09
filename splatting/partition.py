@@ -122,7 +122,7 @@ def assign_views(scene, part: Partition, min_view_frac: float = 0.02):
     for v in scene.views:
         if not v.has_depth:
             continue
-        pw, _, _ = backproject(scene.depth(v.idx), K, scene.T_wc(v.idx), stride=4)
+        pw, _, _ = backproject(scene.mask_depth(v.idx), K, scene.T_wc(v.idx), stride=4)
         if not len(pw):
             continue
         total = (h // 4 + 1) * (w // 4 + 1)

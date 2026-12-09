@@ -1,6 +1,7 @@
 """python -m splatting <stage> ...   (run from the repo root, next to `labeler/`)
 
-    prepare         clip (+ Rosey bag + survey) -> metric scene: poses, undistorted frames, aligned depth, seeds
+    prepare         clip -> scene: poses, undistorted frames, depth, seeds. Bag clips: mocap TF + RealSense depth
+                    (--source ros); video clips: COLMAP poses + sparse points, aligned to the survey (--source sfm)
     partition       (re)build the octree chunks (train does this on first use)
     features        per-mask features from a Hugging Face model -> PCA latent targets
     train           geometry + colour, chunk by chunk
@@ -39,8 +40,8 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("prepare", help="clip + Rosey bag + survey -> scene dir")
-    p.add_argument("clip", type=Path, help="labeled clip dir (has clip.json, annotations.json)")
+    p = sub.add_parser("prepare", help="clip -> scene dir (ROS bags with poses + depth, or RGB video via COLMAP)")
+    p.add_argument("clip", type=Path, help="clip dir (clip.json; annotations.json unless --labels gives them)")
     p.add_argument("out", type=Path, help="scene dir to write, e.g. data/splats/<name>")
     p.add_argument("--rover-bag", type=Path, help="default: session.json, else best /tf overlap next to the clip bag")
     p.add_argument("--survey", type=Path, help="landmark survey dir (costmap bags); default: session.json")
@@ -57,6 +58,21 @@ def main(argv=None):
     p.add_argument("--max-range", type=float, default=6.0)
     p.add_argument("--voxel", type=float, default=0.02, help="seed voxel size (m)")
     p.add_argument("--seed-stride", type=int, default=2)
+    g = p.add_argument_group("input source")
+    g.add_argument("--source", choices=["auto", "ros", "sfm"], default="auto",
+                   help="auto: video clips -> sfm, bag clips -> ros (mocap TF + RealSense depth)")
+    g.add_argument("--labels", type=Path, help="labeled clip of the same source whose annotations.json gives the "
+                   "keyframe masks (e.g. a stride-250 label clip for a stride-25 sfm clip); default: the clip")
+    g = p.add_argument_group("sfm source (COLMAP via pycolmap)")
+    g.add_argument("--sfm-camera-model", default="OPENCV",
+                   help="shared camera model: OPENCV (default) | OPENCV_FISHEYE (GoPro wide / SuperView) | SIMPLE_RADIAL")
+    g.add_argument("--sfm-mapper", choices=["auto", "global", "incremental"], default="auto",
+                   help="auto: global (GLOMAP) when the installed pycolmap has it, else incremental")
+    g.add_argument("--sfm-overlap", type=int, default=10, help="sequential matching window (frames)")
+    g.add_argument("--sfm-max-image-size", type=int, default=1920)
+    g.add_argument("--align", choices=["auto", "tags", "none"], default="auto",
+                   help="SfM frame -> survey world from labeled objects: tags (tag = landmark name), auto (tags, "
+                        "else a search over object/landmark triples), none (normalised SfM units)")
     p.add_argument("--crop-workspace", type=float, default=None, metavar="PAD",
                    help="drop seeds outside the survey's flag polygon grown by PAD metres")
 
@@ -158,7 +174,10 @@ def _run(a, rl):
                               mocap_body=a.mocap_body, marker_link=a.marker_link, camera_flipped=_flip(a.camera_flipped),
                               base_correction_rpy_deg=a.base_correction, aliases=a.alias, scale=a.scale, views=a.views,
                               max_range=a.max_range, voxel=a.voxel, seed_stride=a.seed_stride,
-                              crop_workspace=a.crop_workspace), log=log)
+                              crop_workspace=a.crop_workspace, source=a.source, labels=a.labels,
+                              sfm_camera_model=a.sfm_camera_model, sfm_mapper=a.sfm_mapper,
+                              sfm_overlap=a.sfm_overlap, sfm_max_image_size=a.sfm_max_image_size,
+                              align=a.align), log=log)
         return
     from .scene import Scene
     scene = Scene.open(a.scene)

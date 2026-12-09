@@ -21,6 +21,7 @@ splat = [
     "gsplat>=1.5.3",
     "ninja>=1.13.2",
     "plyfile>=1.1.5",
+    "pycolmap-cuda12>=3.13.0",
     "scipy>=1.18.1",
     "viser>=1.1.1",
 ]
