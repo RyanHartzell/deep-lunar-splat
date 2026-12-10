@@ -18,6 +18,10 @@ Pooling over each mask:
               SigLIP: the attention-pooling head with its keys restricted to the mask (log-area attention bias)
               DINO:   mean of tokens
     both    mean of the L2-normalised crop and patch vectors (needs both to live in the same space: CLIP / SigLIP)
+    dense   no masks: every patch token of every (non-held-out) view, in the text-aligned space where the model has
+            one (CLIP: MaskCLIP tokens; SigLIP: each token through the attention-pooling head as if it were the only
+            key, i.e. the head's value path + MLP; DINO: raw tokens). Makes the whole splat text-searchable, not just
+            the labelled objects. Output: dense/000000.npy (gh, gw, d) float16 latent maps instead of targets/.
 
 Overlaps: things are drawn over stuff and smaller masks over larger ones, so every pixel has at most one segment.
 
@@ -53,7 +57,7 @@ MODELS = {
     "siglip2-so400m": "google/siglip2-so400m-patch14-384",
     "dinov2-b": "facebook/dinov2-base",
 }
-POOLS = ("crop", "patch", "both")
+POOLS = ("crop", "patch", "both", "dense")
 
 
 def resolve_model(name: str) -> str:
@@ -166,6 +170,32 @@ class Extractor:
         layer = vm.encoder.layers[-1]
         v = layer.self_attn.out_proj(layer.self_attn.v_proj(layer.layer_norm1(h)))
         return self.model.visual_projection(vm.post_layernorm(v))
+
+    # ---- dense, text-aligned tokens of one image ----
+    @torch.inference_mode()
+    def dense(self, image: np.ndarray, dense_size: int) -> torch.Tensor:
+        """(gh, gw, D) L2-normalised tokens, short side resized to dense_size (patch grid as in `pooled`)."""
+        h, w = image.shape[:2]
+        sc = dense_size / min(h, w)
+        gh, gw = max(1, round(h * sc / self.patch)), max(1, round(w * sc / self.patch))
+        px = self._pixels([image], (gh * self.patch, gw * self.patch))
+        if self.family == "clip":
+            t = self._maskclip_tokens(px)[0]
+        elif self.family == "siglip":
+            hs = self.vision(pixel_values=px, interpolate_pos_encoding=True).last_hidden_state[0]
+            t = self._siglip_value_tokens(hs)
+        else:
+            t = self.vision(pixel_values=px).last_hidden_state[0, self.n_prefix:]
+        return F.normalize(t[-gh * gw:].float(), dim=-1).reshape(gh, gw, -1)
+
+    def _siglip_value_tokens(self, hs: torch.Tensor) -> torch.Tensor:
+        """Per-token SigLIP embedding: the attention-pooling head with attention restricted to that one token (softmax
+        over a single key = 1), so probe and keys drop out: out_proj(v_proj(token)), then the head's residual MLP."""
+        head = self.vision.head
+        a = head.attention
+        e = a.embed_dim
+        x = a.out_proj(F.linear(hs, a.in_proj_weight[2 * e:], a.in_proj_bias[2 * e:]))
+        return x + head.mlp(head.layernorm(x))
 
     def _siglip_masked_head(self, hs: torch.Tensor, wts: torch.Tensor) -> torch.Tensor:
         head = self.vision.head
@@ -322,6 +352,54 @@ def extract(scene, model: str = "clip-b16", pool: str = "crop", latent_dim: int 
         f"(min {cos.min():.3f}) -> {out}")
     del ex
     torch.cuda.empty_cache()
+    return out
+
+
+def extract_dense(scene, model: str = "siglip2-b16", latent_dim: int = 32, dense_size: int = 512,
+                  device: str = "cuda", name: str | None = None, max_pca_tokens: int = 400_000, log=print) -> Path:
+    """`features --pool dense`: text-aligned patch tokens of every training view (scene.json "holdout" views are
+    skipped, so they stay unseen), a PCA codec over all of them, and one latent map per view."""
+    name = name or feature_name(model, "dense")
+    out = scene.root / "features" / name
+    (out / "dense").mkdir(parents=True, exist_ok=True)
+    hold = set(scene.meta.get("holdout", []))
+    views = [v.idx for v in scene.views if v.idx not in hold]
+    ex = Extractor(model, device)
+    log(f"{ex.repo}: family {ex.family}, dim {ex.dim}, patch {ex.patch}, text {'yes' if ex.has_text else 'no'}; "
+        f"dense tokens of {len(views)} views ({len(hold)} held out), short side {dense_size} px")
+    rot = scene.clip.rotation_deg
+    maps = []
+    for n, vi in enumerate(views):
+        f = ex.dense(to_raw(scene.image(vi), rot), dense_size)          # the encoder sees the scene upright
+        if rot == 180:
+            f = torch.flip(f, (0, 1))                                     # back to the raw orientation of the scene
+        maps.append(f.half().cpu())
+        if (n + 1) % 25 == 0 or n + 1 == len(views):
+            log(f"  {n + 1}/{len(views)} views, grid {tuple(f.shape[:2])}")
+    text_meta = {"family": ex.family, "has_text": ex.has_text, "logit_scale": ex.logit_scale, "logit_bias": ex.logit_bias}
+    del ex
+    torch.cuda.empty_cache()
+    D = maps[0].shape[-1]
+    allt = torch.cat([m.reshape(-1, D) for m in maps])
+    rng = np.random.default_rng(0)
+    pick = rng.choice(len(allt), min(max_pca_tokens, len(allt)), replace=False)
+    sample = allt[torch.from_numpy(pick)].float().numpy()
+    mean, comps, evr = pca(sample, latent_dim)
+    for vi, f in zip(views, maps):
+        z = (f.float().numpy() - mean) @ comps.T
+        np.save(out / "dense" / f"{vi:06d}.npy", z.astype(np.float16))
+    zs = (sample - mean) @ comps.T
+    np.save(out / "latent.npy", zs[:50_000].astype(np.float32))         # for LatentPCA colours
+    np.savez(out / "codec.npz", mean=mean, components=comps)
+    cos = np.sum(F.normalize(torch.from_numpy(zs @ comps + mean), dim=-1).numpy() * sample, 1)
+    meta = {"name": name, "model": model, "repo": resolve_model(model), "pool": "dense", "dim": int(D), "latent_dim": int(comps.shape[0]), "explained_variance": float(evr),
+            "recon_cos_mean": float(cos.mean()), "recon_cos_min": float(cos.min()), "n_segments": 0,
+            "n_views": len(views), "n_tokens": int(len(allt)), "grid": list(maps[0].shape[:2]), "dense_size": dense_size,
+            "holdout": sorted(hold), "categories": []}
+    meta.update(text_meta)
+    (out / "meta.json").write_text(json.dumps(meta, indent=1))
+    log(f"PCA {D} -> {comps.shape[0]}: {evr:.1%} variance, reconstruction cos mean {cos.mean():.3f} "
+        f"(min {cos.min():.3f}) over {len(allt):,} tokens -> {out}")
     return out
 
 

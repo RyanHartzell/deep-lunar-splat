@@ -16,10 +16,10 @@ import time
 import numpy as np
 import torch
 
-from .render import LatentPCA, SplatModel, TextScorer, colorize_depth, heat_overlay
+from .render import LatentPCA, SplatModel, TextScorer, auto_range, colorize_depth, heat_overlay
 from .train import MODEL_DIR
 
-MODES = ("rgb", "depth", "alpha", "feature pca", "text query")
+MODES = ("rgb", "depth", "alpha", "feature pca", "text cosine", "text query")
 
 
 def _quat_wxyz(R: np.ndarray) -> np.ndarray:
@@ -58,18 +58,21 @@ def view(scene, feature: str | None = None, port: int = 8080, max_side: int = 96
     server = viser.ViserServer(port=port)
     server.scene.set_up_direction("+z")
 
-    modes = list(MODES) if model.codec is not None else ["rgb", "depth", "alpha"]
+    has_text = model.codec is not None and bool(model.codec.meta.get("has_text"))
+    modes = [m for m in MODES if model.codec is not None and (has_text or "text" not in m) or m in ("rgb", "depth", "alpha")]
     g_mode = server.gui.add_dropdown("Mode", modes, initial_value="rgb")
     g_query = server.gui.add_text("Query", initial_value="rock")
-    g_lo = server.gui.add_slider("Query lo", 0.0, 1.0, 0.01, 0.5)
-    g_hi = server.gui.add_slider("Query hi", 0.0, 1.0, 0.01, 1.0)
+    g_tmpl = server.gui.add_text("Prompt template", initial_value="a photo of {}")
+    g_auto = server.gui.add_checkbox("Auto range (cosine)", True)
+    g_lo = server.gui.add_slider("Query lo", -1.0, 1.0, 0.005, 0.5)
+    g_hi = server.gui.add_slider("Query hi", -1.0, 1.0, 0.005, 1.0)
     g_res = server.gui.add_slider("Max side (px)", 320, 1920, 32, max_side)
     g_alpha = server.gui.add_checkbox("Mask by alpha", True)
     g_view = server.gui.add_slider("Jump to view", 0, len(scene.views) - 1, 1, 0)
     g_go = server.gui.add_button("Go to view")
     g_stats = server.gui.add_markdown("")
-    if model.codec is None:
-        g_query.disabled = g_lo.disabled = g_hi.disabled = True
+    if not has_text:
+        g_query.disabled = g_lo.disabled = g_hi.disabled = g_tmpl.disabled = g_auto.disabled = True
 
     K0, (W0, H0) = scene.K, scene.size_wh
     fy0 = K0[1, 1]
@@ -97,11 +100,11 @@ def view(scene, feature: str | None = None, port: int = 8080, max_side: int = 96
             client.camera.look_at = T[:3, 3] + T[:3, 2] * 2.0
             client.camera.fov = fov0
 
-    def _score(feat: torch.Tensor) -> np.ndarray:
-        q = g_query.value.strip()
-        if scorer["q"] != q:
-            scorer["s"] = TextScorer(model, [q]) if q else None
-            scorer["q"] = q
+    def _score(feat: torch.Tensor, kind: str) -> np.ndarray:
+        key = (g_query.value.strip(), g_tmpl.value, kind)
+        if scorer["q"] != key:      # text encoder stays loaded; only the prompt is re-encoded
+            scorer["s"] = TextScorer(model, [key[0]], kind=kind, template=key[1], keep_model=True) if key[0] else None
+            scorer["q"] = key
         return scorer["s"](feat)[..., 0] if scorer["s"] is not None else None
 
     def _render(client, side: int) -> np.ndarray:
@@ -111,10 +114,11 @@ def view(scene, feature: str | None = None, port: int = 8080, max_side: int = 96
         fy = h / (2 * np.tan(cam.fov / 2))
         K = np.array([[fy, 0, w / 2], [0, fy, h / 2], [0, 0, 1.0]])
         mode = g_mode.value
+        extra = ""
         t0 = time.perf_counter()
         with lock:
             r = model.render_view(_T_wc(cam.wxyz, cam.position), K, (w, h),
-                                  features=mode in ("feature pca", "text query"))
+                                  features=mode in ("feature pca", "text query", "text cosine"))
             a = r["alpha"]
             rgb = (r["rgb"] * 255).astype(np.uint8)
             if mode == "rgb":
@@ -126,12 +130,21 @@ def view(scene, feature: str | None = None, port: int = 8080, max_side: int = 96
             elif mode == "feature pca" and "feat" in r:
                 img = pca(r["feat"].float().cpu().numpy(), a if g_alpha.value else None)
             elif mode == "text query" and "feat" in r:
-                sc = _score(r["feat"])
+                sc = _score(r["feat"], "score")
                 img = rgb if sc is None else heat_overlay(rgb, sc, g_lo.value, g_hi.value)
+            elif mode == "text cosine" and "feat" in r:
+                sc = _score(r["feat"], "cosine")
+                if sc is None:
+                    img = rgb
+                else:
+                    lo, hi = auto_range(sc, a) if g_auto.value else (g_lo.value, g_hi.value)
+                    img = heat_overlay(rgb, sc, lo, hi)
+                    extra = f" · cos {np.percentile(sc[a > 0.5], 50) if (a > 0.5).any() else 0:.3f} median, " \
+                            f"{sc.max():.3f} max · shown {lo:.3f} to {hi:.3f}"
             else:
                 img = rgb
         dt = time.perf_counter() - t0
-        g_stats.content = f"{w}x{h} · {dt * 1000:.0f} ms · {len(model._gpu['means']) if model._gpu else 0:,} on GPU"
+        g_stats.content = f"{w}x{h} · {dt * 1000:.0f} ms · {len(model._gpu['means']) if model._gpu else 0:,} on GPU" + extra
         return img
 
     def _client_loop(client):
@@ -144,7 +157,7 @@ def view(scene, feature: str | None = None, port: int = 8080, max_side: int = 96
         def _touch(_ev=None):
             dirty["t"], dirty["full"] = time.time(), False
 
-        for g in (g_mode, g_query, g_lo, g_hi, g_res, g_alpha):
+        for g in (g_mode, g_query, g_tmpl, g_auto, g_lo, g_hi, g_res, g_alpha):
             g.on_update(_touch)
 
         _goto(client, 0)

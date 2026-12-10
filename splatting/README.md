@@ -32,8 +32,9 @@ gsplat JIT-compiles its CUDA kernels on first use (~2 min; `ninja` from the venv
 | stage | what it does | writes |
 |---|---|---|
 | `prepare <clip> <out>` | clip (+ Rosey bag or COLMAP) + survey → poses, undistorted frames, depth, seed points | `scene.json`, `images/`, `depth/`, `seeds.npz` (sfm: + `cover/`, `sfm/`) |
+| `import-splat <ply> <out>` | a splat trained elsewhere (3DGS / SparseGS PLY + its COLMAP views) as a scene; Gaussians copied unchanged | `scene.json`, `images/`, `cover/` (splat depth), `partition.json` (1 chunk), `model/chunk_000.pt` |
 | `partition <scene>` | (re)build the octree chunks (`train` does this on first use) | `partition.json` |
-| `features <scene>` | one feature vector per (keyframe, mask) from a HF model → PCA latent targets | `features/<name>/` |
+| `features <scene>` | one feature vector per (keyframe, mask) from a HF model → PCA latent targets; `--pool dense`: every patch token of every training view, no masks | `features/<name>/` |
 | `train <scene>` | geometry + colour, chunk by chunk | `model/chunk_NNN.pt`, `model/train_config.json` |
 | `train-features <scene> <name>` | per-Gaussian latent for one feature set, geometry frozen | `model/features/<name>/chunk_NNN.pt` |
 | `render <scene>` | scene cameras: GT / RGB / depth / feature PCA / query grids + mp4, PSNR | `renders/<feature or rgb>/` |
@@ -87,6 +88,40 @@ Without a `rig_calib.json` the TF needs the flags the calibration would have sup
 `--alias realsense_front_link=realsense_link --marker-link mocap_1_link --camera-flipped no`
 (this bag's URDF already models the upside-down mount: the default `auto` would roll the camera a second time).
 
+## Imported splats: open-vocabulary search on a splat trained elsewhere
+
+Post-training feature injection for a splat we did not train (here the colleague's GoPro SparseGS from
+`aligned_semantic_splats`): the Gaussians are imported as they are, then every Gaussian gets a small latent fitted to
+dense SigLIP 2 tokens of all training views, with geometry frozen. Any text prompt is then scored by cosine similarity
+at runtime.
+
+```bash
+BD=~/Downloads/aligned_semantic_splats
+SCENE=data/splats/gopro_sparsegs
+python -m splatting import-splat $BD/splats/plain/gopro_sparsegs_plain_world.ply $SCENE \
+    --colmap $BD/colmap_world/gopro/sparse/0 --images $BD/colmap_world/gopro/images \
+    --semantic $BD/colmap_world/gopro/semantic --clip data/labels/GOPRO__scan/video/000000-052160_s250_w1920 \
+    --train-transform $BD/transforms/gopro_to_world.json --sh-fix inverse-rotation --rasterizer classic
+#   -> render vs image PSNR: train 28.47 dB (182 views), test 26.84 dB (27 views)   (960x540; full res: 27.6 held out)
+python -m splatting features $SCENE --model siglip2-b16 --pool dense       # 182 views, 32x57 tokens each, 768 -> 32 PCA
+python -m splatting train-features $SCENE siglip2-b16_dense                  # ~2 min, geometry frozen
+python -m splatting render $SCENE --feature siglip2-b16_dense --views 64 104 160 --query rock "metal truss"
+python -m splatting view $SCENE --feature siglip2-b16_dense                  # mode "text cosine", any prompt
+```
+
+* `import-splat` copies means / log-scales / quaternions / logit-opacities / SH from the PLY into `model/chunk_000.pt`
+  unchanged and stores how to render them in `scene.json` `"render"` (rasteriser, the 0.2-training-unit near cull,
+  and `--sh-fix inverse-rotation` for that bundle's SH export bug, applied to view directions, not to the SH).
+  mip-splatting PLYs (`filter_3D`) are rejected for now. Every 8th view is held out of feature training (`--holdout`).
+* `--pool dense`: SigLIP tokens go through the attention-pooling head as if each were its only key (value path +
+  MLP), the SigLIP analogue of MaskCLIP for CLIP, so each token lives in the text-aligned space. Targets are per-view
+  latent maps (`dense/*.npy`); `train-features` fits every pixel the splat covers (bilinearly upsampled targets).
+* Viewer mode **text cosine**: raw cosine between the decoded per-pixel feature and the prompt embedding (`Prompt
+  template`, default "a photo of {}"), auto-ranged per frame (median to 99.5th percentile of covered pixels) or set by
+  the sliders. **text query** keeps the model's calibrated score (tiny for single SigLIP tokens).
+* Without fine-tuning this is qualitatively searchable, not a segmenter: distinctive things ("metal truss", "orange
+  bucket", "white plastic sheet") localise well on held-out views; "rock" and "crater" mostly light up the sand.
+
 ## GoPro (MP4) clips: labeling only, no training yet
 
 The labeler extracts and labels plain videos (`Source: video` on the start page, frames downscaled to
@@ -139,7 +174,8 @@ stream describe (renders of it look upside down). The CLIP encoder is fed uprigh
 | `sfm.py` | `import_pycolmap` (preloads the CUDA 12 runtime from the venv's nvidia wheels), `run_sfm` (SIFT, sequential matching, global or incremental mapping), COLMAP camera undistortion, `umeyama`, `triangulate_rays`, `align_tracks` |
 | `geometry.py` | `Undistorter` (plumb_bob → pinhole at the training size), `to_raw` (clip ↔ raw orientation), `zbuffer`, `backproject`, `VoxelAccumulator`, workspace polygon helpers |
 | `partition.py` | adaptive octree chunks (`build_partition`, `Partition`, `Chunk`), view assignment, depth-based per-chunk pixel masks (`chunk_pixel_mask`), `frustum_visible` |
-| `features.py` | `Extractor` (any `transformers` CLIP / SigLIP / DINOv2 checkpoint; crop, MaskCLIP / attention-pooled patch, or both), `keyframe_masks` (COCO masks → training camera), `extract` (stage 2), PCA `Codec` (latent ↔ feature, text scoring) |
+| `importer.py` | `import-splat`: PLY + COLMAP views → scene dir (Gaussians unchanged), splat depth for `cover/`, PSNR check |
+| `features.py` | `Extractor` (any `transformers` CLIP / SigLIP / DINOv2 checkpoint; crop, MaskCLIP / attention-pooled patch, both, or dense tokens), `keyframe_masks` (COCO masks → training camera), `extract` (stage 2), PCA `Codec` (latent ↔ feature, text scoring) |
 | `model.py` | Gaussian parameters (`init_params` from seeds), `render` (one gsplat call for RGB + latent + expected depth), chunk save / load, SSIM |
 | `train.py` | `train_geometry` (stage 3: RGB L1 + SSIM + relative depth L1, gsplat `DefaultStrategy` densification under a VRAM-derived cap), `train_features` (stage 4: latent L1 to the mask targets, geometry frozen); both emit metrics |
 | `render.py` | `SplatModel` (CPU-resident chunks, frustum-culled GPU gather), `render_views`, `render_bev` (orthographic, aligned to the nav2 costmap grid), `LatentPCA`, `TextScorer`, depth / heat colouring |

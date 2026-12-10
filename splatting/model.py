@@ -50,8 +50,12 @@ def init_params(seeds: dict[str, np.ndarray], sh_degree: int, init_opacity: floa
 def render(params, viewmats: torch.Tensor, Ks: torch.Tensor, width: int, height: int, sh_degree: int,
            feat: torch.Tensor | None = None, with_rgb: bool = True, with_depth: bool = True,
            camera_model: str = "pinhole", near: float = 0.05, far: float = 1e3, packed: bool = True,
-           backgrounds: torch.Tensor | None = None):
-    """Render C cameras. Returns dict(rgb (C,H,W,3)?, feat (C,H,W,d)?, depth (C,H,W,1)?, alpha (C,H,W,1), info)."""
+           backgrounds: torch.Tensor | None = None, sh_dir_rotation: torch.Tensor | None = None,
+           rasterize_mode: str = "classic", eps2d: float = 0.3):
+    """Render C cameras. Returns dict(rgb (C,H,W,3)?, feat (C,H,W,d)?, depth (C,H,W,1)?, alpha (C,H,W,1), info).
+
+    sh_dir_rotation (3, 3): evaluate the SH at view directions `dirs @ sh_dir_rotation` (row vectors), for imported
+    splats whose SH coefficients sit in another frame than their means (see `render_options`)."""
     means = params["means"]
     parts, names = [], []
     if with_rgb:
@@ -61,6 +65,8 @@ def render(params, viewmats: torch.Tensor, Ks: torch.Tensor, width: int, height:
         if sh_degree > 0:
             campos = torch.linalg.inv(viewmats[0])[:3, 3]
             dirs = means - campos
+            if sh_dir_rotation is not None:
+                dirs = dirs @ sh_dir_rotation
             rgb = spherical_harmonics(sh_degree, dirs, coeffs[:, :(sh_degree + 1) ** 2])
         else:
             rgb = coeffs[:, 0] * C0
@@ -76,7 +82,8 @@ def render(params, viewmats: torch.Tensor, Ks: torch.Tensor, width: int, height:
     out, alpha, info = rasterization(
         means, params["quats"], torch.exp(params["scales"]), torch.sigmoid(params["opacities"]), colors,
         viewmats, Ks, width, height, near_plane=near, far_plane=far, packed=packed, camera_model=camera_model,
-        render_mode="RGB+ED" if with_depth else "RGB", backgrounds=backgrounds)
+        render_mode="RGB+ED" if with_depth else "RGB", backgrounds=backgrounds, rasterize_mode=rasterize_mode,
+        eps2d=eps2d)
     res, c = {"alpha": alpha, "info": info}, 0
     for name, d in names:
         res[name] = out[..., c:c + d]
@@ -85,6 +92,22 @@ def render(params, viewmats: torch.Tensor, Ks: torch.Tensor, width: int, height:
         res["depth"] = out[..., c:c + 1]
     res.pop("_", None)
     return res
+
+
+def render_options(scene, device: str = "cuda") -> dict:
+    """Extra `render` kwargs a scene asks for (scene.json "render"; empty for scenes trained here). Imported splats
+    (`import-splat`) store the rasteriser they were trained with, their near-plane cull and any SH frame fix."""
+    o = dict(scene.meta.get("render") or {})
+    out = {}
+    if "near" in o:
+        out["near"] = float(o["near"])
+    if "rasterize_mode" in o:
+        out["rasterize_mode"] = o["rasterize_mode"]
+    if "eps2d" in o:
+        out["eps2d"] = float(o["eps2d"])
+    if o.get("sh_dir_rotation") is not None:
+        out["sh_dir_rotation"] = torch.tensor(o["sh_dir_rotation"], dtype=torch.float32, device=device)
+    return out
 
 
 def save_chunk(path: Path, params, core: torch.Tensor, extra: dict | None = None):

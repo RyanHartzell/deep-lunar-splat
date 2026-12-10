@@ -23,7 +23,7 @@ import torch
 from gsplat.strategy import DefaultStrategy
 from gsplat.strategy.ops import remove
 
-from .model import bytes_per_gaussian, init_params, load_chunk, render, save_chunk, ssim
+from .model import bytes_per_gaussian, init_params, load_chunk, render, render_options, save_chunk, ssim
 from .partition import Partition, build_partition, chunk_pixel_mask
 
 MODEL_DIR = "model"
@@ -212,6 +212,8 @@ def train_features(scene, feature: str, cfg: FeatureTrainConfig, chunks: list[in
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     fdir = scene.root / "features" / feature
+    dense = json.loads((fdir / "meta.json").read_text()).get("pool") == "dense"
+    ropts = render_options(scene, device)
     latent = torch.from_numpy(np.load(fdir / "latent.npy")).float().to(device)
     d = latent.shape[1]
     latent = torch.cat([torch.zeros(1, d, device=device), latent])     # row 0 = "no segment"
@@ -220,7 +222,9 @@ def train_features(scene, feature: str, cfg: FeatureTrainConfig, chunks: list[in
     out.mkdir(parents=True, exist_ok=True)
     K = torch.from_numpy(scene.K).float().to(device)[None]
     W, H = scene.size_wh
-    have = {int(p.stem) for p in (fdir / "targets").glob("*.png")}
+    # dense feature sets: one (gh, gw, d) latent map per view, fitted on every pixel the chunk owns;
+    # mask feature sets: one latent per segment, fitted on the segment's pixels
+    have = {int(p.stem) for p in (fdir / ("dense" if dense else "targets")).glob("*.npy" if dense else "*.png")}
     todo = [c for c in part.chunks if chunks is None or c.id in chunks]
     for ci, c in enumerate(todo):
         t_chunk = time.time()
@@ -240,8 +244,12 @@ def train_features(scene, feature: str, cfg: FeatureTrainConfig, chunks: list[in
             t0 = time.time()
             tg = {}
             for v in views:
-                t = cv2.imread(str(fdir / "targets" / f"{v:06d}.png"), cv2.IMREAD_UNCHANGED).astype(np.int64)
                 m = chunk_pixel_mask(scene.mask_depth(v), scene.K, scene.T_wc(v), c, part.halo / 2)
+                if dense:
+                    z = torch.from_numpy(np.load(fdir / "dense" / f"{v:06d}.npy")).permute(2, 0, 1)   # (d, gh, gw)
+                    tg[v] = (z.pin_memory(), torch.from_numpy(m).pin_memory())
+                    continue
+                t = cv2.imread(str(fdir / "targets" / f"{v:06d}.png"), cv2.IMREAD_UNCHANGED).astype(np.int64)
                 t[~m] = 0
                 tg[v] = torch.from_numpy(t).pin_memory()
             vmats = {v: _viewmat(scene, v, device) for v in views}
@@ -250,12 +258,21 @@ def train_features(scene, feature: str, cfg: FeatureTrainConfig, chunks: list[in
                 if not order:
                     order = list(rng.permutation(views))
                 v = order.pop()
-                t = tg[v].to(device, non_blocking=True)
-                sup = t > 0
-                if not sup.any():
-                    continue
-                r = render(geo, vmats[v], K, W, H, 0, feat=feat, with_rgb=False, with_depth=False)
-                loss = (r["feat"][0][sup] - latent[t[sup]]).abs().mean()
+                if dense:
+                    z, sup = (x.to(device, non_blocking=True) for x in tg[v])
+                    if not sup.any():
+                        continue
+                    target = torch.nn.functional.interpolate(z[None].float(), size=(H, W), mode="bilinear",
+                                                             align_corners=False)[0].permute(1, 2, 0)
+                    r = render(geo, vmats[v], K, W, H, 0, feat=feat, with_rgb=False, with_depth=False, **ropts)
+                    loss = (r["feat"][0][sup] - target[sup]).abs().mean()
+                else:
+                    t = tg[v].to(device, non_blocking=True)
+                    sup = t > 0
+                    if not sup.any():
+                        continue
+                    r = render(geo, vmats[v], K, W, H, 0, feat=feat, with_rgb=False, with_depth=False, **ropts)
+                    loss = (r["feat"][0][sup] - latent[t[sup]]).abs().mean()
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 seen |= feat.grad.abs().sum(-1) > 0

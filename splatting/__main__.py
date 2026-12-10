@@ -2,8 +2,9 @@
 
     prepare         clip -> scene: poses, undistorted frames, depth, seeds. Bag clips: mocap TF + RealSense depth
                     (--source ros); video clips: COLMAP poses + sparse points, aligned to the survey (--source sfm)
+    import-splat    scene from a splat trained elsewhere (PLY + COLMAP views); the Gaussians are copied unchanged
     partition       (re)build the octree chunks (train does this on first use)
-    features        per-mask features from a Hugging Face model -> PCA latent targets
+    features        per-mask (or --pool dense: per-patch) features from a Hugging Face model -> PCA latent targets
     train           geometry + colour, chunk by chunk
     train-features  per-Gaussian latent for one feature set (geometry frozen)
     render          scene cameras: RGB / depth / feature PCA / text relevancy grids + mp4
@@ -76,6 +77,22 @@ def main(argv=None):
     p.add_argument("--crop-workspace", type=float, default=None, metavar="PAD",
                    help="drop seeds outside the survey's flag polygon grown by PAD metres")
 
+    p = sub.add_parser("import-splat", help="scene dir from a splat trained elsewhere (PLY + COLMAP views); "
+                                            "Gaussians copied unchanged")
+    p.add_argument("ply", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--colmap", type=Path, required=True, help="COLMAP model of the training views (PINHOLE, undistorted)")
+    p.add_argument("--images", type=Path, required=True, help="the undistorted training images")
+    p.add_argument("--clip", type=Path, required=True, help="labeler clip the images come from")
+    p.add_argument("--semantic", type=Path, help="semantic label PNGs named like the images (marks annotated views)")
+    p.add_argument("--scale", type=float, default=0.5, help="training-size factor of the scene images")
+    p.add_argument("--train-transform", type=Path, help="{s, R, t} from the splat's training frame to the PLY frame")
+    p.add_argument("--sh-fix", default="none", choices=["none", "inverse-rotation"])
+    p.add_argument("--rasterizer", default="classic", choices=["classic", "antialiased"],
+                   help="classic = 3DGS / SparseGS; antialiased = mip-splatting's 2D filter (--kernel-size)")
+    p.add_argument("--kernel-size", type=float, default=0.1)
+    p.add_argument("--holdout", type=int, default=8, help="every N-th view (sorted) is held out of feature training (0: none)")
+
     p = sub.add_parser("partition", help="(re)build octree chunks")
     p.add_argument("scene", type=Path)
     p.add_argument("--max-seeds", type=int, default=600_000)
@@ -86,9 +103,10 @@ def main(argv=None):
     p.add_argument("scene", type=Path)
     p.add_argument("--model", default="clip-b16", help="clip-b16 | clip-l14 | siglip-b16 | siglip2-b16 | "
                                                          "siglip2-so400m | dinov2-b | hf:<repo>")
-    p.add_argument("--pool", default="crop", choices=["crop", "patch", "both"])
-    p.add_argument("--latent-dim", type=int, default=16)
-    p.add_argument("--dense-size", type=int, default=448, help="short side for patch pooling")
+    p.add_argument("--pool", default="crop", choices=["crop", "patch", "both", "dense"],
+                   help="dense: every patch token of every training view, no masks (whole scene text-searchable)")
+    p.add_argument("--latent-dim", type=int, default=None, help="PCA latent size (default 16; 32 for --pool dense)")
+    p.add_argument("--dense-size", type=int, default=None, help="short side for patch / dense tokens (default 448; 512 dense)")
     p.add_argument("--crop-bg", default="fill", choices=["fill", "keep"], help="pixels outside the mask in crops")
     p.add_argument("--name", help="feature set name (default <model>_<pool>)")
 
@@ -160,7 +178,7 @@ def main(argv=None):
     if a.cmd in ("view", "info"):
         return _run(a, None)
     from .runlog import RunLog
-    root = a.out if a.cmd == "prepare" else a.scene
+    root = a.out if a.cmd in ("prepare", "import-splat") else a.scene
     cfg = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}
     with RunLog(root, a.cmd, sys.argv, cfg) as rl:
         _run(a, rl)
@@ -179,14 +197,23 @@ def _run(a, rl):
                               sfm_overlap=a.sfm_overlap, sfm_max_image_size=a.sfm_max_image_size,
                               align=a.align), log=log)
         return
+    if a.cmd == "import-splat":
+        from .importer import import_splat
+        import_splat(a.ply, a.out, a.colmap, a.images, a.clip, a.scale, a.train_transform, a.sh_fix, a.rasterizer,
+                     a.kernel_size, a.holdout, a.semantic, log=log)
+        return
     from .scene import Scene
     scene = Scene.open(a.scene)
     if a.cmd == "partition":
         from .partition import build_partition
         build_partition(scene, a.max_seeds, a.min_chunk, a.halo, log=log).save(scene.root)
     elif a.cmd == "features":
-        from .features import extract
-        extract(scene, a.model, a.pool, a.latent_dim, a.dense_size, a.crop_bg, name=a.name, log=log)
+        if a.pool == "dense":
+            from .features import extract_dense
+            extract_dense(scene, a.model, a.latent_dim or 32, a.dense_size or 512, name=a.name, log=log)
+        else:
+            from .features import extract
+            extract(scene, a.model, a.pool, a.latent_dim or 16, a.dense_size or 448, a.crop_bg, name=a.name, log=log)
     elif a.cmd == "train":
         from .train import TrainConfig, train_geometry
         cfg = TrainConfig(iters=a.iters, sh_degree=a.sh_degree, vram_gb=a.vram_gb, lambda_depth=a.lambda_depth,

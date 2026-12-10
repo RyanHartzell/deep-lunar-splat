@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .features import CANONICAL_NEGATIVES, Codec, Extractor
-from .model import load_chunk, render
+from .model import load_chunk, render, render_options
 from .partition import Partition, frustum_visible
 from .train import MODEL_DIR
 
@@ -42,6 +42,7 @@ class SplatModel:
             raise FileNotFoundError(f"no trained chunks in {scene.root / MODEL_DIR}")
         self.codec = Codec(scene.root / "features" / feature) if feature else None
         self.feature = feature
+        self.ropts = render_options(scene, device)
         self._gpu_key, self._gpu = None, None
 
     def __len__(self):
@@ -88,7 +89,7 @@ class SplatModel:
         Kt = torch.from_numpy(np.asarray(K, float)).float().to(self.device)[None]
         feat = g.get("feat") if features and self.codec is not None else None
         r = render(g, vm, Kt, size_wh[0], size_wh[1], self.sh_degree if camera_model == "pinhole" else 0, feat=feat,
-                   camera_model=camera_model, packed=False)
+                   camera_model=camera_model, packed=False, **self.ropts)
         out = {"rgb": r["rgb"][0].clamp(0, 1).cpu().numpy(), "depth": r["depth"][0, ..., 0].cpu().numpy(),
                "alpha": r["alpha"][0, ..., 0].cpu().numpy()}
         if feat is not None:
@@ -134,34 +135,61 @@ def heat_overlay(rgb: np.ndarray, score: np.ndarray, lo: float = 0.5, hi: float 
     return (rgb.astype(np.float32) * (1 - a) + heat * a).astype(np.uint8)
 
 
+_TEXT_EXTRACTORS: dict = {}
+
+
+def text_extractor(model: str, device: str = "cuda") -> Extractor:
+    """One Extractor per model, kept for the process (the viewer re-encodes a prompt on every edit)."""
+    if (model, device) not in _TEXT_EXTRACTORS:
+        _TEXT_EXTRACTORS[(model, device)] = Extractor(model, device)
+    return _TEXT_EXTRACTORS[(model, device)]
+
+
 class TextScorer:
-    def __init__(self, model: SplatModel, queries: list[str], device: str = "cuda"):
+    """kind="score": the model's calibrated relevancy (SigLIP sigmoid / CLIP LERF relevancy, Codec.score);
+    kind="cosine": raw cosine between the decoded per-pixel feature and the prompt embedding (open-vocabulary,
+    uncalibrated: compare within a view, or use an auto range)."""
+
+    def __init__(self, model: SplatModel, queries: list[str], device: str = "cuda", kind: str = "score",
+                 template: str = "a photo of {}", keep_model: bool = False):
         self.codec = model.codec
         if self.codec is None or not self.codec.meta.get("has_text"):
             raise ValueError("text queries need a feature set from a CLIP / SigLIP model")
-        ex = Extractor(self.codec.meta["model"], device)
-        tmpl = lambda q: f"a photo of {q}"  # noqa: E731
+        ex = text_extractor(self.codec.meta["model"], device) if keep_model else Extractor(self.codec.meta["model"], device)
+        tmpl = (lambda q: template.format(q)) if "{}" in template else (lambda q: q)  # noqa: E731
         self.text = torch.from_numpy(ex.text([tmpl(q) for q in queries])).to(device)
         self.neg = torch.from_numpy(ex.text([tmpl(q) for q in CANONICAL_NEGATIVES])).to(device)
-        self.queries = queries
-        del ex
-        torch.cuda.empty_cache()
+        self.queries, self.kind = queries, kind
+        if not keep_model:
+            del ex
+            torch.cuda.empty_cache()
 
     @torch.no_grad()
     def __call__(self, z: torch.Tensor) -> np.ndarray:
         f = self.codec.decode(z.float())
+        if self.kind == "cosine":
+            return (f @ self.text.T).cpu().numpy()                       # (H, W, Q) in [-1, 1]
         return self.codec.score(f, self.text, self.neg).cpu().numpy()   # (H, W, Q)
+
+
+def auto_range(score: np.ndarray, alpha: np.ndarray | None = None, lo_pct: float = 50, hi_pct: float = 99.5):
+    """Display range of an uncalibrated score (cosine) over the pixels the splat covers."""
+    v = score[alpha > 0.5] if alpha is not None and (alpha > 0.5).any() else score.ravel()
+    lo, hi = np.percentile(v, [lo_pct, hi_pct])
+    return float(lo), float(max(hi, lo + 1e-4))
 
 
 # ---------------- drivers ----------------
 def render_views(scene, out: Path, feature: str | None = None, views: list[int] | None = None,
-                 queries: list[str] | None = None, video: bool = True, log=print):
+                 queries: list[str] | None = None, video: bool = True, score: str | None = None, log=print):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     model = SplatModel(scene, feature)
     log(f"{len(model):,} Gaussians in {len(model.chunks)} chunk(s)")
     pca = LatentPCA(scene.root / "features" / feature) if feature else None
-    scorer = TextScorer(model, queries) if queries else None
+    if score is None:   # dense feature sets: SigLIP / CLIP probabilities of single tokens are tiny; show cosine
+        score = "cosine" if model.codec is not None and model.codec.meta.get("pool") == "dense" else "score"
+    scorer = TextScorer(model, queries, kind=score) if queries else None
     K, wh = scene.K, scene.size_wh
     views = views if views is not None else [v.idx for v in scene.views]
     frames, psnrs = [], []
@@ -181,7 +209,8 @@ def render_views(scene, out: Path, feature: str | None = None, views: list[int] 
             if scorer is not None:
                 sc = scorer(r["feat"])
                 for q in range(sc.shape[-1]):
-                    t = heat_overlay(rgb, sc[..., q])
+                    rng = auto_range(sc[..., q], r["alpha"]) if score == "cosine" else (0.5, 1.0)
+                    t = heat_overlay(rgb, sc[..., q], *rng)
                     cv2.putText(t, scorer.queries[q], (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
                     tiles.append(t)
         grid = _grid(tiles)
