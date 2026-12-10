@@ -256,3 +256,80 @@ the scene can still run them.
   also checks it independently with instance centroids (`metrics.json: match.dist_cm`). rose-crpnvs' ICP refinement is skipped
   because it degraded the marker residual here, and mip-splatting's `filter_3D` is rescaled by this repo (rose-crpnvs does not).
 - BAGS is not wired in. `splatting/` on `feature/deep-splatting-pipeline` is a separate gsplat-based pipeline; the two do not share code.
+
+## Segmentation of rendered views vs the labels (`semlift.segeval`)
+Renders a **plain** (unhighlighted) trained splat from every training view that corresponds to a labelled frame, runs SAM 3
+text prompts (`rock`, `crater`) on the renders and, as a control, on the source frames, and scores both against the label
+masks. It is not a DVC stage: it runs in this repo's `.venv` (gsplat, transformers, pycocotools, pycolmap; nothing extra) and
+uses the locally cached SAM 3 weights (`unsloth/sam3.1`).
+
+```bash
+# GoPro splat (camera: self, trained on all views). The GT is undistorted with the SfM camera, as build_scene did:
+.venv/bin/python -m semlift.segeval --ply gopro_plain.ply --cameras data/work/gopro/mip/model/cameras.json \
+    --clip data/labels/gopro --undistort data/work/gopro/colmap/sfm --out data/segeval/gopro
+# mastcam splat aligned onto the GoPro frame (camera: known, trained with --eval -> 1 in 8 views held out):
+.venv/bin/python -m semlift.segeval --ply mastcam_plain_aligned_to_gopro.ply --cameras data/work/mastcam/mip/model/cameras.json \
+    --transform data/align/transform.json --clip data/labels/mastcam --llffhold 8 --out data/segeval/mastcam
+```
+
+| needs | why |
+|---|---|
+| `--cameras` `<run>/model/cameras.json` (or `scene/sparse/0`) | training-view poses, in the frame of the PLY the model wrote |
+| `--transform` `align/transform.json` | only for a PLY that was moved after training (`aligned.ply`, `*_world.ply`: compose with `world/*_to_world.json`) |
+| `--clip` the labelled clip | frames, `semantic/`, `masks/`, `labels.json`; image names = frame names (`--train-clip` if the splat used another clip of the same source, matched by `video_idx` / `bag_idx`) |
+| `--undistort` / `--gt-dir` | labels must be in the training images' geometry: `known` clips are redone from `clip.json`; `self` clips need the SfM OPENCV camera (`colmap/sfm`) or the undistorted `scene/` dir |
+
+Steps (`map → render → segment → metrics`) are cached in `--out`; `--redo <step>` recomputes. Outputs: `mapping.json` (view ↔
+source frame ↔ label frame, pose, train / test), `render/`, `source/`, `gt/`, `pred_{render,source}.json` (COCO results),
+`metrics.json`, `per_frame.csv`, `panels/` (source | render | GT | prediction).
+
+Metrics per class and kind (render / source) and split (all / train / test): IoU, Dice, precision, recall at `--sem-thresh`
+(0.3) on the semantic map (pixel = class of the highest-scoring instance covering it), **pixel AP** (threshold-free), and
+**instance AP / AP50 / AP75** (COCO segm, pycocotools) against the label instances; `mIoU`, `mDice`, `pixel_mAP`,
+`instance_mAP` average rock and crater. `unknown` pixels are ignored and `unknown` instances are crowd regions. Views are
+rendered with the principal point at the image centre, as 3DGS / mip-splatting trained them; mip-splatting's 3D filter is
+folded into the Gaussians and its 2D filter is gsplat's antialiased mode (`--kernel-size 0.1`).
+
+## Foundation-model features of the label classes (`semlift.vlfeat`)
+Same env as `segeval` (this repo's `.venv`, local weight caches only). Backbones: **DINOv2** ViT-S/14 + registers (torch hub
+cache) at a 1036 px long side (74 x 42 patches for 16:9) and **SigLIP2** B/16 vision tower (HF cache) at 896 px (56 x 32,
+interpolated position embeddings); `--res dinov2=1400` etc. for finer grids.
+
+```bash
+# a) mask-averaged features of every rock / crater instance -> anchors (class centroids), background prototypes,
+#    PCA + t-SNE plots, separability stats  (optionally --exclude-segeval <dir> to keep evaluated test views out)
+#    Built from the held-out, fully labelled 2026-11-12 mastcam clips in labels/ (--include-empty: their unannotated frames
+#    are pure background); categories other than --classes (unknown, sun, artificial) are neither a class nor background.
+.venv/bin/python -m semlift.vlfeat anchors --include-empty --out data/vlfeat/anchors --clip \
+    labels/mastcam_bags_2026-11-12T22-42-34/mastcam_front_color_image_raw_compressed/000000-001017_s9_r180 \
+    labels/mastcam_bags_2026-11-12T23-24-52/mastcam_front_color_image_raw_compressed/002264-004003_s9_r180
+# b, c) per-patch cosine similarity of segeval renders (and source frames, the control) to the anchors -> per-pixel softmax
+#    over {background, rock, crater} -> IoU / Dice / pixel AP / instance AP, exactly as segeval scores SAM 3
+.venv/bin/python -m semlift.vlfeat eval --segeval data/segeval/gopro --clip data/labels/gopro \
+    --anchors data/vlfeat/anchors --out data/vlfeat/gopro [--temperature 0.05]
+```
+`anchors` writes `<model>/{pca.svg, tsne.svg, embedding.png, anchors.npz, features.npz, stats.json}`; `stats.json` has the
+anchor cosines and leave-one-out nearest-anchor accuracy. `eval` writes `<model>/{metrics.json, per_frame.csv, panels/}`
+(`heat_*` = P(class) heatmaps) and `summary.json`; similarities are cached at patch resolution, so a different
+`--temperature` only re-scores. The background logit is the max similarity over 8 k-means prototypes of unlabelled patches
+(`--background mean` for a single background centroid); a softmax over rock / crater alone would force every pixel into a
+class. Instance AP uses connected components of the argmax map, so touching instances merge: prefer pixel AP for this method.
+
+**Pixel alignment.** Patch grids are coarse (DINOv2 ~26 px, SigLIP2 ~34 px per cell on a 1920 px frame), so `eval` upsamples
+the similarity maps with a colour **guided filter** on the frame (default, `--guide-radius 16 --guide-eps 1e-4`; nearly free),
+and `--shift N` (both `anchors` and `eval`) runs the backbone on N² sub-patch-shifted copies and interleaves them into an N×
+denser grid (N² × backbone cost). On the source frames of the labelled GoPro clip (207 frames, held-out anchors):
+
+| | rock IoU | rock pixel AP | rock instance AP | mIoU |
+|---|---|---|---|---|
+| DINOv2, bilinear | 0.268 | 0.633 | 0.019 | 0.157 |
+| DINOv2, guided r16 | 0.303 | 0.655 | 0.050 | 0.174 |
+| SigLIP2, bilinear | 0.193 | 0.351 | 0.008 | 0.102 |
+| SigLIP2, guided r16 | 0.225 | 0.375 | 0.019 | 0.116 |
+| SigLIP2, `--shift 2` + guided r16 | 0.254 | 0.441 | 0.032 | 0.132 |
+
+Larger radii (one cell) raise IoU a little more but lower pixel AP. Crater scores barely move: their errors are
+crater-vs-background confusion, not boundary placement. MastCam 12/03 shows the same ordering with smaller gains.
+
+**SAM 3 prompts** (`segeval`) are text only: each `--classes` name ("rock", "crater") is the prompt; no boxes, points or
+exemplars are given.
