@@ -14,7 +14,8 @@ Steps, each cached in --out (delete a file / dir, or pass --redo STEP, to recomp
             --transform x' = s R x + t moves the cameras into the PLY's frame (e.g. align/transform.json for the
             mastcam splat aligned onto the GoPro one).                                     -> mapping.json
 2. render   every mapped view with gsplat, mip-splatting's 3D filter folded into scales/opacities and its 2D filter
-            as gsplat's antialiased mode (eps2d = --kernel-size). Also writes the labelled source frame and its GT
+            as gsplat's antialiased mode (eps2d = --kernel-size), Gaussians nearer than 0.2 training units culled as in
+            3DGS (see --train-transform, --sh-fix for splats exported to another frame). Also writes the labelled source frame and its GT
             in the training images' geometry (undistorted as the pipeline did).   -> render/, source/, gt/
 3. segment  SAM 3 text prompts (--classes) on both the renders and the source frames (the source run is the control:
             it separates "the splat lost the object" from "the segmenter misses it anyway"). -> pred_<kind>.json
@@ -267,26 +268,47 @@ def step_render(a, out):
     g = GtGeometry(a, views[0]["W"], views[0]["H"])
     log(f"render: {len(todo)} views; GT: {g.desc}")
     G = load_ply_gaussians(a.ply, "cuda")
+    tt = read_json(a.train_transform) if a.train_transform else None
+    near = a.near_plane if a.near_plane is not None else 0.2 * (float(tt["s"]) if tt else 1.0)
+    Q = None
+    if a.sh_fix == "inverse-rotation":
+        if tt is None:
+            sys.exit("--sh-fix inverse-rotation needs --train-transform")
+        from gsplat.cuda._wrapper import spherical_harmonics
+        R = torch.tensor(tt["R"], dtype=torch.float32, device="cuda"); Q = R @ R          # row vectors: d @ (R R) = R^T R^T d
+    eps2d, rmode = (a.kernel_size, "antialiased") if a.kernel_size > 0 else (0.3, "classic")
     log(f"  {G['n']:,} Gaussians, SH degree {G['sh_degree']}, mip 3D filter {'folded in' if G['filter_3D'] else 'absent'}, "
-        f"2D filter eps {a.kernel_size}")
+        f"{rmode} rasterizer eps2d {eps2d}, near plane {near:.3f}, SH fix {a.sh_fix}")
+    psnr_rows = []
     t0 = time.time()
     for k, r in enumerate(todo):
         K = torch.tensor([[r["fx"], 0, r["cx"]], [0, r["fy"], r["cy"]], [0, 0, 1]], dtype=torch.float32, device="cuda")[None]
         vm = torch.linalg.inv(torch.tensor(r["c2w"], dtype=torch.float64)).float().cuda()[None]
         with torch.no_grad():
-            img, alpha, _ = rasterization(G["means"], G["quats"], G["scales"], G["opacities"], G["colors"], vm, K, r["W"], r["H"],
-                                          sh_degree=G["sh_degree"], near_plane=0.01, far_plane=1e10,
-                                          eps2d=a.kernel_size, rasterize_mode="antialiased" if a.kernel_size > 0 else "classic")
+            colors, deg = G["colors"], G["sh_degree"]
+            if Q is not None:                                                # evaluate SH ourselves with corrected directions
+                C = torch.tensor(r["c2w"], dtype=torch.float32, device="cuda")[:3, 3]
+                d = G["means"] - C; d = d / d.norm(dim=1, keepdim=True)
+                colors, deg = (spherical_harmonics(G["sh_degree"], d @ Q, G["colors"]) + 0.5).clamp_min(0), None
+            img, alpha, _ = rasterization(G["means"], G["quats"], G["scales"], G["opacities"], colors, vm, K, r["W"], r["H"],
+                                          sh_degree=deg, near_plane=near, far_plane=1e10, eps2d=eps2d, rasterize_mode=rmode)
         img = img + (1 - alpha) * a.background                               # composite over the background
         rgb = (img[0].clamp(0, 1).cpu().numpy() * 255 + 0.5).astype(np.uint8)
         cv2.imwrite(str(out / "render" / f"{r['view']}.png"), rgb[..., ::-1])
         src, sem, ins = g.load(a.clip, r["view"], r["label_frame"], r["W"], r["H"])
         cv2.imwrite(str(out / "source" / f"{r['view']}.jpg"), src[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 95])
         cv2.imwrite(str(out / "gt" / f"{r['view']}_sem.png"), sem); cv2.imwrite(str(out / "gt" / f"{r['view']}_ins.png"), ins)
+        psnr = -10 * np.log10(np.mean((rgb.astype(np.float32) - src) ** 2) / 255 ** 2 + 1e-12)
+        psnr_rows.append(dict(view=r["view"], split=r["split"], psnr=round(float(psnr), 3)))
         if k % 20 == 0 or k == len(todo) - 1:
-            psnr = -10 * np.log10(np.mean((rgb.astype(np.float32) - src) ** 2) / 255 ** 2 + 1e-12)
             log(f"  {k + 1}/{len(todo)} {r['view']} ({r['split']}) PSNR vs source {psnr:.1f} dB  [{time.time() - t0:.0f}s]")
     del G; torch.cuda.empty_cache()
+    with open(out / "psnr.csv", "w", newline="") as fh:            # sanity check: a wrongly posed / coloured render shows here first
+        w = csv.DictWriter(fh, fieldnames=["view", "split", "psnr"]); w.writeheader(); w.writerows(psnr_rows)
+    for sp in ("train", "test"):
+        v = [x["psnr"] for x in psnr_rows if x["split"] == sp]
+        if v:
+            log(f"  mean PSNR {sp}: {np.mean(v):.2f} dB over {len(v)} views")
 
 
 # ------------------------------------------------------------------------------------------------------------ segment
@@ -400,8 +422,12 @@ class Evaluator:
     semantic prediction (0 background, i + 1 = classes[i]; IoU / Dice / precision / recall), dets COCO results for view k
     (instance AP). result() -> {kind: {split: metrics}}; rows = per-frame CSV rows."""
 
-    def __init__(self, segeval_dir, clip, classes, panels=0, panel_dir=None):
+    def __init__(self, segeval_dir, clip, classes, panels=0, panel_dir=None, borders=(0,)):
+        """borders: also score with pixels within b px of a GT label edge ignored (b = 0 is the main result, metrics.json;
+        b > 0 -> metrics_border<b>.json, the protocol of the colleague's lifted-label scores uses 4). Instance AP is not
+        affected by the band."""
         from pycocotools import mask as mask_util
+        self.borders = sorted(set(borders) | {0})
         self.dir = Path(segeval_dir)
         M = read_json(self.dir / "mapping.json"); self.meta = M["meta"]; self.views = views = M["views"]
         labels = read_json(Path(clip) / "labels.json")
@@ -432,7 +458,14 @@ class Evaluator:
             self.splits["test"] = [k for k, r in enumerate(views) if r["split"] == "test"]
         self.panel_dir = Path(panel_dir) if panel_dir else None
         self.panel_ids = set(np.linspace(0, len(views) - 1, min(panels, len(views))).round().astype(int).tolist()) if panels else set()
-        self.acc, self.dets, self.rows = {}, {}, []
+        self.acc, self.dets, self.rows = {b: {} for b in self.borders}, {}, []
+
+    @staticmethod
+    def edge_band(sem, b):
+        """pixels within b px of a boundary between different semantic ids."""
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * b + 1, 2 * b + 1))
+        s = sem.astype(np.uint16)
+        return cv2.dilate(s, k) != cv2.erode(s, k)
 
     def gt(self, k):
         """-> (gtc (H, W) int: 0 background, i + 1 = classes[i]; valid (H, W) bool: not an ignored category)."""
@@ -444,17 +477,28 @@ class Evaluator:
 
     def image(self, kind, k):
         r = self.views[k]
-        p = self.dir / "render" / f"{r['view']}.png" if kind == "render" else self.dir / "source" / f"{r['view']}.jpg"
+        p = self.dir / "source" / f"{r['view']}.jpg" if kind == "source" else self.dir / "render" / f"{r['view']}.png"
         return cv2.imread(str(p))[..., ::-1].copy()
 
     def add(self, kind, k, score, pred, dets, label=None):
         C, r = self.C, self.views[k]
-        gtc, valid = self.gt(k)
-        acc = self.acc.setdefault(kind, {s: dict(tp=np.zeros(len(C)), fp=np.zeros(len(C)), fn=np.zeros(len(C)), bg=np.zeros(3),
-                                                 pos=np.zeros((len(C), N_BINS)), neg=np.zeros((len(C), N_BINS))) for s in self.splits})
+        gtc, valid0 = self.gt(k)
         self.dets.setdefault(kind, []).extend(dets)
         row = dict(view=r["view"], label_frame=r["label_frame"], split=r["split"], kind=kind)
         in_split = [s for s, ids in self.splits.items() if k in ids]
+        for b in self.borders:
+            valid = valid0 & ~self.edge_band(gtc, b) if b else valid0
+            self._accumulate(b, kind, score, pred, gtc, valid, in_split, row if b == 0 else {})
+        self.rows.append(row)
+        if k in self.panel_ids and self.panel_dir:
+            self.panel_dir.mkdir(parents=True, exist_ok=True)
+            write_panel(self.panel_dir / f"{kind}_{r['view']}.jpg", self.image("source", k), self.image("render", k), kind, gtc, pred,
+                        valid0, label or "prediction")
+
+    def _accumulate(self, b, kind, score, pred, gtc, valid, in_split, row):
+        C = self.C
+        acc = self.acc[b].setdefault(kind, {s: dict(tp=np.zeros(len(C)), fp=np.zeros(len(C)), fn=np.zeros(len(C)), bg=np.zeros(3),
+                                                    pos=np.zeros((len(C), N_BINS)), neg=np.zeros((len(C), N_BINS))) for s in self.splits})
         for ci, c in enumerate(C):
             g = (gtc == ci + 1) & valid; p = (pred == ci + 1) & valid
             tp, fp, fn = (g & p).sum(), (~g & p).sum(), (g & ~p).sum()
@@ -468,15 +512,10 @@ class Evaluator:
         gb, pb = (gtc == 0) & valid, (pred == 0) & valid
         for s in in_split:
             acc[s]["bg"] += ((gb & pb).sum(), (~gb & pb).sum(), (gb & ~pb).sum())
-        self.rows.append(row)
-        if k in self.panel_ids and self.panel_dir:
-            self.panel_dir.mkdir(parents=True, exist_ok=True)
-            write_panel(self.panel_dir / f"{kind}_{r['view']}.jpg", self.image("source", k), self.image("render", k), kind, gtc, pred,
-                        valid, label or "prediction")
 
-    def result(self):
+    def result(self, border=0):
         C, out = self.C, {}
-        for kind, acc in self.acc.items():
+        for kind, acc in self.acc[border].items():
             res = {}
             for s, ids in self.splits.items():
                 A = acc[s]; per = {}
@@ -504,8 +543,12 @@ class Evaluator:
         return out
 
     def write(self, out_dir, extra_meta=None, name="metrics.json", csv_name="per_frame.csv"):
-        result = dict(meta=dict(**self.meta, classes=self.C, n_views=len(self.views),
-                                splits={s: len(v) for s, v in self.splits.items()}, **(extra_meta or {})), kinds=self.result())
+        meta = dict(**self.meta, classes=self.C, n_views=len(self.views), splits={s: len(v) for s, v in self.splits.items()},
+                    **(extra_meta or {}))
+        for b in self.borders[1:]:
+            stem, ext = os.path.splitext(name)
+            write_json(Path(out_dir) / f"{stem}_border{b}{ext}", dict(meta=dict(meta, ignore_border_px=b), kinds=self.result(b)))
+        result = dict(meta=meta, kinds=self.result())
         write_json(Path(out_dir) / name, result)
         with open(Path(out_dir) / csv_name, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(self.rows[0].keys())); w.writeheader(); w.writerows(self.rows)
@@ -515,7 +558,7 @@ class Evaluator:
 
 def step_metrics(a, out, kinds):
     from pycocotools import mask as mask_util
-    ev = Evaluator(out, a.clip, a.classes, a.panels, out / "panels")
+    ev = Evaluator(out, a.clip, a.classes, a.panels, out / "panels", borders=a.ignore_border)
     for kind in kinds:
         by_img = {}
         for d in read_json(out / f"pred_{kind}.json"):
@@ -535,7 +578,7 @@ PAL = np.array([[0, 0, 0], [255, 80, 40], [40, 160, 255]], np.uint8)       # bg,
 
 def write_panel(path, src, ren, kind, gtc, pred, valid, label="prediction"):
     """source | render / GT | prediction (on the image the prediction came from); grey = ignored pixels."""
-    base = ren if kind == "render" else src
+    base = src if kind == "source" else ren
     n = int(max(gtc.max(), pred.max())) + 1
     pal = PAL if len(PAL) >= n else np.concatenate([PAL, np.random.default_rng(0).integers(0, 255, (n, 3), dtype=np.uint8)])
 
@@ -582,7 +625,16 @@ def main(argv=None):
                                                        "OPENCV camera (colmap/sfm) for --camera self datasets")
     g.add_argument("--gt-dir", help="already-undistorted scene dir with images/, semantic/, masks/ named like the training views")
     g = ap.add_argument_group("render")
-    g.add_argument("--kernel-size", type=float, default=0.1, help="mip-splatting 2D filter (its --kernel_size); 0 = classic 3DGS")
+    g.add_argument("--kernel-size", type=float, default=0.1, help="mip-splatting 2D filter (its --kernel_size); 0 = classic 3DGS "
+                   "(e.g. SparseGS): 0.3 px dilation, no opacity compensation")
+    g.add_argument("--train-transform", help="similarity JSON {s, R, t} from the frame the splat was TRAINED in to the PLY / camera "
+                   "frame, for splats exported to another frame (e.g. transforms/gopro_to_world.json). Sets the 3DGS near-plane "
+                   "cull (0.2 training units = 0.2 s) and is needed by --sh-fix")
+    g.add_argument("--near-plane", type=float, help="near-plane cull in PLY units (default 0.2 training units, as 3DGS / "
+                   "mip-splatting cull Gaussians closer than 0.2; 0.2 s with --train-transform)")
+    g.add_argument("--sh-fix", choices=["none", "inverse-rotation"], default="none",
+                   help="inverse-rotation: the export rotated the SH coefficients by R^T instead of R (aligned_semantic_splats "
+                        "bundle, 2026-12); colours are then evaluated at view directions R^T R^T d. Needs --train-transform")
     g.add_argument("--background", type=float, default=0.0, help="background grey level (3DGS default black)")
     g = ap.add_argument_group("segment / metrics")
     g.add_argument("--classes", nargs="+", default=["rock", "crater"], help="label categories, also used as SAM 3 text prompts")
@@ -592,6 +644,8 @@ def main(argv=None):
     g.add_argument("--sem-thresh", type=float, default=0.3, help="score threshold for the semantic map (IoU / Dice)")
     g.add_argument("--kinds", nargs="+", default=["render", "source"], choices=["render", "source"])
     g.add_argument("--panels", type=int, default=12, help="number of evenly spaced views to draw comparison panels for")
+    g.add_argument("--ignore-border", type=int, nargs="*", default=[4], help="also write metrics_border<b>.json with pixels "
+                   "within b px of a label edge ignored (the lifted-label protocol uses 4)")
     ap.add_argument("--steps", nargs="+", default=list(STEPS), choices=STEPS)
     ap.add_argument("--redo", nargs="*", default=[], choices=STEPS, help="recompute these steps even if cached")
     a = ap.parse_args(argv)

@@ -288,7 +288,30 @@ Metrics per class and kind (render / source) and split (all / train / test): IoU
 **instance AP / AP50 / AP75** (COCO segm, pycocotools) against the label instances; `mIoU`, `mDice`, `pixel_mAP`,
 `instance_mAP` average rock and crater. `unknown` pixels are ignored and `unknown` instances are crowd regions. Views are
 rendered with the principal point at the image centre, as 3DGS / mip-splatting trained them; mip-splatting's 3D filter is
-folded into the Gaussians and its 2D filter is gsplat's antialiased mode (`--kernel-size 0.1`).
+folded into the Gaussians and its 2D filter is gsplat's antialiased mode (`--kernel-size 0.1`; `0` = classic 3DGS rasteriser,
+e.g. SparseGS). Gaussians nearer than 0.2 training units are culled, as the 3DGS rasteriser does in training (otherwise
+unpruned floaters just in front of the cameras appear). `psnr.csv` holds render-vs-photo PSNR per view: check it first.
+`metrics_border4.json` repeats the pixel metrics with a 4 px band around label edges ignored (`--ignore-border`).
+
+### The aligned world-frame bundle (`aligned_semantic_splats`, 2026-12)
+Poses, PLYs and undistorted images / masks are all in one metric Z-up world frame, and image names are the label-clip frame
+names, so no `--transform` and no undistortion are needed. The bundle's PLYs rotate the SH coefficients by Rᵀ instead of R;
+`--sh-fix inverse-rotation` (with `--train-transform`, which also sets the 0.2 s near cull) corrects that at render time.
+With it, held-out PSNR matches the bundle README to within 0.05 dB for all four models.
+
+```bash
+BD=~/Downloads/aligned_semantic_splats; CAM=gopro; M=mip; CLIP=data/labels/GOPRO__scan/video/000000-052160_s250_w1920
+.venv/bin/python -m semlift.segeval --ply $BD/splats/plain/${CAM}_${M}_plain_world.ply --cameras $BD/colmap_world/$CAM/sparse/0 \
+    --clip $CLIP --gt-dir $BD/colmap_world/$CAM --include-empty --llffhold 8 --kernel-size 0.1 \
+    --train-transform $BD/transforms/${CAM}_to_world.json --sh-fix inverse-rotation --out data/segeval/${CAM}_${M}
+# (SparseGS: --kernel-size 0)
+# the colleague's lifted per-Gaussian labels, recovered from the highlighted PLYs and scored on the same views
+.venv/bin/python -m semlift.lifteval --segeval data/segeval/${CAM}_${M} --clip $CLIP --plain $BD/splats/plain/${CAM}_${M}_plain_world.ply \
+    --highlighted $BD/splats/highlighted/$M/${CAM}_query_{rock,crater}_world.ply --train-transform $BD/transforms/${CAM}_to_world.json
+```
+`lifteval` writes `metrics_lifted.json` (+ `_border4`), `per_frame_lifted.csv` and `pred_lifted/` label maps. Its default
+rule (unlabelled Gaussians vote for background, opacity < 0.3 = background) with the 4 px band reproduces the colleague's
+held-out IoU (GoPro mip-splatting: rock 0.818, crater 0.496 vs 0.82, 0.50).
 
 ## Foundation-model features of the label classes (`semlift.vlfeat`)
 Same env as `segeval` (this repo's `.venv`, local weight caches only). Backbones: **DINOv2** ViT-S/14 + registers (torch hub

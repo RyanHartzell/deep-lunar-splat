@@ -448,7 +448,7 @@ def cmd_eval(a):
         if bb is not None:
             del bb
             import torch; torch.cuda.empty_cache()
-        ev = Evaluator(seg, a.clip, classes, a.panels, rd / "panels")  # c) softmax -> metrics
+        ev = Evaluator(seg, a.clip, classes, a.panels, rd / "panels", borders=a.ignore_border)  # c) softmax -> metrics
         for kind in a.kinds:
             S = np.load(md / f"sims_{kind}_{tag}.npz")
             for k, r in enumerate(views):
@@ -516,6 +516,7 @@ def main(argv=None):
     p.add_argument("--out-name", default="", help="suffix of the per-model result dir (to compare settings side by side)")
     p.add_argument("--min-area", type=int, default=100, help="smallest connected component reported as an instance (px)")
     p.add_argument("--panels", type=int, default=12)
+    p.add_argument("--ignore-border", type=int, nargs="*", default=[4], help="also write metrics_border<b>.json (label-edge band ignored)")
     p.add_argument("--redo", nargs="*", default=[], choices=["sims"])
     a = ap.parse_args(argv)
     {"anchors": cmd_anchors, "eval": cmd_eval}[a.cmd](a)
