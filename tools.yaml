@@ -1,0 +1,15 @@
+# Machine-specific locations. Edit for your machine; nothing else in the repo contains absolute paths.
+# Each stage runs in the env that has what it needs:
+#   hloc      pycolmap + hloc (SfM, undistortion, ground plane)
+#   mip       mip-splatting env: torch + diff-gaussian-rasterization (+ plyfile, scipy, cv2): training, lift, query, align, world, match, videos
+#   sparsegs  SparseGS env (its own diff-gaussian-rasterization)
+#   da3       Depth-Anything-3 env (+ pycolmap, cv2.aruco): depth priors, tag scale
+tools:
+  hloc_py: ~/miniconda3/envs/hloc/bin/python
+  mip_py: ~/miniconda3/envs/mip-splatting/bin/python
+  sparsegs_py: ~/miniconda3/envs/SparseGS/bin/python
+  da3_py: ~/miniconda3/envs/da3/bin/python
+  mip_repo: ~/photorealsim_paper/mip-splatting
+  sparsegs_repo: ~/photorealsim_paper/SparseGS
+  da3_repo: ~/photorealsim_paper/Depth-Anything-3
+  crpnvs: ~/crpnvs          # github.com/RoSE-Lab-Admin/rose-crpnvs (align.py, check_scale.py, compute_cs.py)
